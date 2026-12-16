@@ -6,7 +6,16 @@
     "build": "node build.mjs"
   },
   "dependencies": {
+    "@visx/axis": "3.12.0",
+    "@visx/curve": "3.12.0",
+    "@visx/event": "3.12.0",
+    "@visx/grid": "3.12.0",
+    "@visx/group": "3.12.0",
     "@visx/responsive": "3.12.0",
+    "@visx/scale": "3.12.0",
+    "@visx/shape": "3.12.0",
+    "@visx/tooltip": "3.12.0",
+    "d3-array": "3.2.4",
     "react": "19.2.4",
     "react-dom": "19.2.4"
   },

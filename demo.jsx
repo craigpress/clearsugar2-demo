@@ -1,6 +1,6 @@
 // demo/main.tsx
 import { createRoot } from "react-dom/client";
-import { useState as useState9, useEffect as useEffect4 } from "react";
+import { useState as useState14, useEffect as useEffect7 } from "react";
 
 // demo/intelligence.tsx
 import {
@@ -29,6 +29,10 @@ function localHour(ts) {
   const d = typeof ts === "number" ? new Date(ts) : ts;
   const h = parseInt(hourFmt.format(d), 10);
   return h === 24 ? 0 : h;
+}
+function localDateKey(ts) {
+  const d = typeof ts === "number" ? new Date(ts) : ts;
+  return d.toLocaleDateString("en-CA", { timeZone: PATIENT_TZ });
 }
 
 // src/lib/prediction/physiological-model.ts
@@ -112,6 +116,30 @@ function calculateIOB(treatments, profile, atTime) {
 }
 
 // src/lib/types.ts
+var TREND_ARROWS = {
+  DoubleUp: "\u21C8",
+  SingleUp: "\u2191",
+  FortyFiveUp: "\u2197",
+  Flat: "\u2192",
+  FortyFiveDown: "\u2198",
+  SingleDown: "\u2193",
+  DoubleDown: "\u21CA",
+  "NOT COMPUTABLE": "\xB7",
+  "RATE OUT OF RANGE": "\u26A0",
+  None: "\xB7",
+};
+var TREND_LABELS = {
+  DoubleUp: "Rising fast",
+  SingleUp: "Rising",
+  FortyFiveUp: "Rising slowly",
+  Flat: "Steady",
+  FortyFiveDown: "Falling slowly",
+  SingleDown: "Falling",
+  DoubleDown: "Falling fast",
+  "NOT COMPUTABLE": "calculating",
+  "RATE OUT OF RANGE": "Out of range",
+  None: "waiting",
+};
 var GLUCOSE_RANGES = {
   URGENT_LOW: 54,
   LOW: 70,
@@ -166,6 +194,13 @@ function trendDayBounds(date2, startHour = 0) {
   const bounds = dayBounds(date2);
   if (!bounds || !startHour) return bounds;
   return [atLocalHour(bounds[0], startHour), atLocalHour(bounds[1], startHour)];
+}
+function trendDateKey(now, startHour = 0) {
+  const key = localDateKey(now);
+  if (!startHour || localHour(now) >= startHour) return key;
+  return new Date(Date.parse(key + "T00:00:00Z") - 864e5)
+    .toISOString()
+    .slice(0, 10);
 }
 var round = (n, d = 2) => Math.round(n * 10 ** d) / 10 ** d;
 function classifyTreatments(treatments) {
@@ -369,7 +404,7 @@ function basalSegments(b) {
   }
   return out;
 }
-function iobSeries(treatments, profile, from, to, stepMs2) {
+function iobSeries(treatments, profile, from, to, stepMs) {
   if (!profile) return [];
   const rows = treatments
     .map((t) => ({ t, ms: treatmentTime(t) }))
@@ -381,7 +416,7 @@ function iobSeries(treatments, profile, from, to, stepMs2) {
     .sort((a, b) => a.ms - b.ms);
   const out = [];
   let lo = 0;
-  for (let ms = from; ms <= to; ms += stepMs2) {
+  for (let ms = from; ms <= to; ms += stepMs) {
     while (lo < rows.length && rows[lo].ms < ms - TREATMENT_LOOKBACK_MS) lo++;
     let hi = lo;
     while (hi < rows.length && rows[hi].ms <= ms) hi++;
@@ -398,6 +433,23 @@ function iobSeries(treatments, profile, from, to, stepMs2) {
     });
   }
   return out;
+}
+function percentile(sorted, p) {
+  if (!sorted.length) return null;
+  const pos = (sorted.length - 1) * p;
+  const lo = Math.floor(pos),
+    hi = Math.ceil(pos);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+}
+function modeMinutes(modes, kind, from, to, now) {
+  let total = 0;
+  for (const m of modes) {
+    if (m.kind !== kind) continue;
+    const a = Math.max(m.ms, from),
+      b = Math.min(m.end ?? now, to);
+    if (b > a) total += b - a;
+  }
+  return Math.round(total / MIN);
 }
 function buildTrendDay(input) {
   const startHour = input.dayStartHour ?? 0;
@@ -494,6 +546,200 @@ function buildTrendDay(input) {
         (b) => b.kind !== "automatic" && b.carbs !== null,
       ).length,
     },
+  };
+}
+function completeDays(days, now, startHour = 0) {
+  const today = Date.parse(trendDateKey(now, startHour) + "T00:00:00Z");
+  return Array.from({ length: days }, (_, i) =>
+    new Date(today - (days - i) * 864e5).toISOString().slice(0, 10),
+  );
+}
+function buildTrendPatterns(input) {
+  const startHour = input.dayStartHour ?? 0;
+  const keys = completeDays(input.days, input.now, startHour);
+  const spans2 = keys.map((k) => trendDayBounds(k, startHour));
+  if (spans2.some((s) => !s)) return null;
+  const start2 = spans2[0][0];
+  const end2 = spans2[spans2.length - 1][1];
+  const c = classifyTreatments(input.treatments);
+  const bm = basalMinutes(c, start2, end2);
+  const hourCache = /* @__PURE__ */ new Map();
+  const hourOf = (ms) => {
+    const k = Math.floor(ms / HOUR);
+    let h = hourCache.get(k);
+    if (h === void 0) {
+      h = localHour(k * HOUR);
+      hourCache.set(k, h);
+    }
+    return h;
+  };
+  const dayOf = (ms) => spans2.findIndex((s) => ms >= s[0] && ms < s[1]);
+  const cell = keys.map(() =>
+    Array.from({ length: 24 }, () => ({
+      sum: 0,
+      n: 0,
+      susp: 0,
+      auto: 0,
+      units: 0,
+      meals: 0,
+      grams: 0,
+      iobs: [],
+    })),
+  );
+  keys.forEach((_, d) => {
+    const [a, b] = spans2[d];
+    for (let ms = a; ms < b; ms += MIN) {
+      const i = Math.round((ms - start2) / MIN);
+      const x2 = cell[d][hourOf(ms)];
+      if (bm.suspended[i]) x2.susp++;
+      if (!Number.isNaN(bm.rate[i])) {
+        x2.sum += bm.rate[i] / 60;
+        x2.n++;
+      }
+    }
+  });
+  const iob = iobSeries(
+    input.treatments,
+    input.profile,
+    start2,
+    end2 - 1,
+    15 * MIN,
+  );
+  const iobByHour = Array.from({ length: 24 }, () => []);
+  for (const p of iob) {
+    const h = hourOf(p.ms);
+    iobByHour[h].push(p.units);
+    const d = dayOf(p.ms);
+    if (d >= 0 && Number.isFinite(bm.rate[Math.floor((p.ms - start2) / MIN)]))
+      cell[d][h].iobs.push(p.units);
+  }
+  const autoN = new Array(24).fill(0),
+    autoU = new Array(24).fill(0),
+    mealN = new Array(24).fill(0),
+    carbs = new Array(24).fill(0);
+  const daily = keys.map((date2, d) => ({
+    date: date2,
+    totalUnits: 0,
+    basalUnits: round(
+      cell[d].reduce((s, x2) => s + x2.sum, 0),
+      2,
+    ),
+    bolusUnits: 0,
+    automaticUnits: 0,
+    carbsGrams: 0,
+    mealBoluses: 0,
+    automaticBoluses: 0,
+    suspendMinutes: cell[d].reduce((s, x2) => s + x2.susp, 0),
+    siteChange: false,
+  }));
+  for (const b of c.boluses) {
+    const d = dayOf(b.ms);
+    if (d < 0) continue;
+    const h = hourOf(b.ms);
+    const bucket = cell[d][h];
+    if (b.kind === "automatic") {
+      bucket.auto++;
+      bucket.units += b.units;
+    } else if (b.carbs !== null) bucket.meals++;
+    bucket.grams += b.carbs ?? 0;
+    daily[d].bolusUnits += b.units;
+    carbs[h] += b.carbs ?? 0;
+    daily[d].carbsGrams += b.carbs ?? 0;
+    if (b.kind === "automatic") {
+      autoN[h]++;
+      autoU[h] += b.units;
+      daily[d].automaticBoluses++;
+      daily[d].automaticUnits += b.units;
+    } else if (b.carbs !== null) {
+      mealN[h]++;
+      daily[d].mealBoluses++;
+    }
+  }
+  for (const x2 of c.loggedCarbs) {
+    const d = dayOf(x2.ms);
+    if (d < 0) continue;
+    cell[d][hourOf(x2.ms)].grams += x2.grams;
+    carbs[hourOf(x2.ms)] += x2.grams;
+    daily[d].carbsGrams += x2.grams;
+  }
+  for (const e of c.events) {
+    const d = e.type === "site_change" ? dayOf(e.ms) : -1;
+    if (d >= 0) daily[d].siteChange = true;
+  }
+  if (c.modes.length) {
+    daily.forEach((row, d) => {
+      row.sleepMinutes = modeMinutes(
+        c.modes,
+        "sleep",
+        spans2[d][0],
+        spans2[d][1],
+        input.now,
+      );
+      row.exerciseMinutes = modeMinutes(
+        c.modes,
+        "exercise",
+        spans2[d][0],
+        spans2[d][1],
+        input.now,
+      );
+    });
+  }
+  for (const row of daily) {
+    row.bolusUnits = round(row.bolusUnits, 2);
+    row.automaticUnits = round(row.automaticUnits, 2);
+    row.carbsGrams = Math.round(row.carbsGrams);
+    row.totalUnits = round(row.basalUnits + row.bolusUnits, 2);
+  }
+  const hourly = Array.from({ length: 24 }, (_, hour) => {
+    const covered = cell.map((day2) => day2[hour]).filter((x2) => x2.n >= 30);
+    const mean2 = (k) =>
+      round(covered.reduce((s, x2) => s + x2[k], 0) / covered.length, 3);
+    const rates = covered
+      .map((x2) => x2.sum / (x2.n / 60))
+      .sort((a, b) => a - b);
+    const q = (p) => {
+      const v = percentile(rates, p);
+      return v === null ? null : round(v, 3);
+    };
+    const iobs = [...iobByHour[hour]].sort((a, b) => a - b);
+    const iv = percentile(iobs, 0.5);
+    return {
+      hour,
+      covered: covered.length
+        ? {
+            days: covered.length,
+            auto: mean2("auto"),
+            units: mean2("units"),
+            meals: mean2("meals"),
+            carbs: mean2("grams"),
+            suspended: mean2("susp"),
+            iob: percentile(
+              covered.flatMap((x2) => x2.iobs).sort((a, b) => a - b),
+              0.5,
+            ),
+          }
+        : null,
+      basalMedian: q(0.5),
+      basalP25: q(0.25),
+      basalP75: q(0.75),
+      iobMedian: iv === null ? null : round(iv, 3),
+      automaticBolusesPerDay: round(autoN[hour] / input.days, 3),
+      automaticUnitsPerDay: round(autoU[hour] / input.days, 3),
+      mealBolusesPerDay: round(mealN[hour] / input.days, 3),
+      carbsPerDay: round(carbs[hour] / input.days, 2),
+      suspendMinutesPerDay: round(
+        cell.reduce((s, day2) => s + day2[hour].susp, 0) / input.days,
+        2,
+      ),
+    };
+  });
+  return {
+    days: input.days,
+    start: iso(start2),
+    end: iso(end2),
+    ...(startHour ? { dayStartHour: startHour } : {}),
+    hourly,
+    daily,
   };
 }
 
@@ -4335,7 +4581,7 @@ function Shell({ route, reset, children }) {
           </nav>
         </div>
       </header>
-      <div className="ci">
+      <div className={inside2 || route === "bolus" ? "ci" : "website"}>
         {inside2 && (
           <div className="ci-frame">
             <div className="ci-top">
@@ -4366,7 +4612,11 @@ function Shell({ route, reset, children }) {
             </div>
           </div>
         )}
-        <main className="ci-content">
+        <main
+          className={
+            inside2 || route === "bolus" ? "ci-content" : "web-content"
+          }
+        >
           {inside2 && tabs[section] && (
             <nav className="ci-tabs" aria-label={section + " views"}>
               {tabs[section].map(([path, title]) => (
@@ -5387,60 +5637,6 @@ function Intelligence(props) {
         }
       />
     );
-  if (route === "dashboard")
-    return (
-      <div className="ci-stack">
-        <section className="ci-card">
-          <h1>Dashboard</h1>
-          <Stats
-            rows={[
-              ["Sensor glucose", s.rows.at(-1)[1] + " mg/dL"],
-              ["Last reading", "11:55 PM ET"],
-              [
-                "Time in range \xB7 14 days",
-                pct(
-                  s.rows.filter((r) => r[1] >= 70 && r[1] <= 180).length /
-                    s.rows.length,
-                ),
-              ],
-            ]}
-          />
-          <div className="demo-controls">
-            <select
-              aria-label="Review date"
-              value={date2}
-              onChange={(e) => choose(e.target.value)}
-            >
-              {dates.map((d) => (
-                <option key={d}>{d}</option>
-              ))}
-            </select>
-            <a className="ci-button" href={url("today")}>
-              Open Intelligence →
-            </a>
-          </div>
-        </section>
-        <DayPlot s={s} date={date2} />
-      </div>
-    );
-  if (route === "meals")
-    return (
-      <section className="ci-card">
-        <h1>Meals</h1>
-        <p>Fictional entries · Eastern time · Open a meal for a replay.</p>
-        <Table
-          columns={["Time", "Carbs", "Glucose \xB7 mg/dL", "Replay"]}
-          rows={[...s.meals]
-            .reverse()
-            .map(([t, , v]) => [
-              time(t),
-              v + " g",
-              s.rows[at(t)][1],
-              <a href={link("replay", t)}>Replay →</a>,
-            ])}
-        />
-      </section>
-    );
   const Page =
     {
       "today/live": Live,
@@ -5453,44 +5649,129 @@ function Intelligence(props) {
       patterns: Findings,
       "patterns/overview": Grid,
       data: Data,
-      insights: Findings,
-      analysis: Grid,
     }[route] ?? Today;
   return <Page {...props} />;
 }
 
-// src/components/trends/DayChart.tsx
+// demo/website.tsx
+import {
+  useId as useId3,
+  useState as useState12,
+  useMemo as useMemo7,
+  useRef as useRef6,
+  useEffect as useEffect6,
+} from "react";
+
+// demo/chart.tsx
 import {
   useMemo as useMemo3,
   useRef as useRef4,
   useState as useState8,
 } from "react";
+import { LinePath, Bar } from "@visx/shape";
+import { scaleTime, scaleLinear } from "@visx/scale";
+import { AxisBottom, AxisLeft } from "@visx/axis";
+import { GridRows } from "@visx/grid";
+import { Group } from "@visx/group";
+import { curveMonotoneX } from "@visx/curve";
 import { ParentSize } from "@visx/responsive";
+import { useTooltip } from "@visx/tooltip";
+import { localPoint } from "@visx/event";
+import { createPortal } from "react-dom";
+import { bisector } from "d3-array";
 
-// src/components/trends/format.ts
-var TZ = "America/New_York";
-var timeFmt = new Intl.DateTimeFormat("en-US", {
-  timeZone: TZ,
-  hour: "numeric",
-  minute: "2-digit",
-});
-var hourFmt2 = new Intl.DateTimeFormat("en-US", {
-  timeZone: TZ,
-  hour: "numeric",
-});
-var dayFmt = new Intl.DateTimeFormat("en-US", {
-  timeZone: TZ,
-  weekday: "short",
-  month: "short",
-  day: "numeric",
-});
-var fmtTime = (ms) => timeFmt.format(ms);
-var fmtHourTick = (ms) => hourFmt2.format(ms);
-function linear(d0, d1, r0, r1) {
-  const k = (r1 - r0) / (d1 - d0 || 1);
-  const f = (v) => r0 + (v - d0) * k;
-  f.invert = (px) => d0 + (px - r0) / (k || 1);
-  return f;
+// src/lib/stats-util.ts
+function percentile2(sortedAsc, fraction2) {
+  if (sortedAsc.length === 0) return 0;
+  if (sortedAsc.length === 1) return sortedAsc[0];
+  const idx = fraction2 * (sortedAsc.length - 1);
+  const lower = Math.floor(idx);
+  const upper = Math.ceil(idx);
+  if (lower === upper) return sortedAsc[lower];
+  return (
+    sortedAsc[lower] + (sortedAsc[upper] - sortedAsc[lower]) * (idx - lower)
+  );
+}
+function minOf(values) {
+  if (values.length === 0) return 0;
+  let m = values[0];
+  for (let i = 1; i < values.length; i++) {
+    if (values[i] < m) m = values[i];
+  }
+  return m;
+}
+function maxOf(values) {
+  if (values.length === 0) return 0;
+  let m = values[0];
+  for (let i = 1; i < values.length; i++) {
+    if (values[i] > m) m = values[i];
+  }
+  return m;
+}
+
+// src/lib/statistics.ts
+function calculateStats(readings) {
+  if (readings.length === 0) {
+    return {
+      count: 0,
+      mean: 0,
+      median: 0,
+      stddev: 0,
+      min: 0,
+      max: 0,
+      gmi: 0,
+      cv: 0,
+      timeInRange: { veryLow: 0, low: 0, inRange: 0, high: 0, veryHigh: 0 },
+    };
+  }
+  const values = readings.map((r) => r.sgv);
+  const n = values.length;
+  const mean2 = values.reduce((s, v) => s + v, 0) / n;
+  const sorted = [...values].sort((a, b) => a - b);
+  const median =
+    n % 2 === 1
+      ? sorted[Math.floor(n / 2)]
+      : Math.round((sorted[n / 2 - 1] + sorted[n / 2]) / 2);
+  const variance = values.reduce((s, v) => s + (v - mean2) ** 2, 0) / n;
+  const stddev = Math.sqrt(variance);
+  const cv = mean2 > 0 ? (stddev / mean2) * 100 : 0;
+  const gmi = 3.31 + 0.02392 * mean2;
+  let veryLow = 0,
+    low = 0,
+    inRange = 0,
+    high = 0,
+    veryHigh = 0;
+  for (const v of values) {
+    if (v < GLUCOSE_RANGES.URGENT_LOW) veryLow++;
+    else if (v < GLUCOSE_RANGES.LOW) low++;
+    else if (v <= GLUCOSE_RANGES.TARGET_HIGH) inRange++;
+    else if (v <= GLUCOSE_RANGES.HIGH) high++;
+    else veryHigh++;
+  }
+  return {
+    count: n,
+    mean: Math.round(mean2),
+    median,
+    stddev: Math.round(stddev),
+    min: minOf(values),
+    max: maxOf(values),
+    gmi: Math.round(gmi * 10) / 10,
+    cv: Math.round(cv),
+    timeInRange: {
+      veryLow: Math.round((veryLow / n) * 100),
+      low: Math.round((low / n) * 100),
+      inRange: Math.round((inRange / n) * 100),
+      high: Math.round((high / n) * 100),
+      veryHigh: Math.round((veryHigh / n) * 100),
+    },
+  };
+}
+function glucoseColorClass(sgv) {
+  if (sgv < GLUCOSE_RANGES.URGENT_LOW) return "text-red-400";
+  if (sgv < GLUCOSE_RANGES.LOW) return "text-amber-400";
+  if (sgv <= GLUCOSE_RANGES.TARGET_HIGH) return "text-emerald-400";
+  if (sgv <= GLUCOSE_RANGES.HIGH) return "text-amber-400";
+  return "text-red-400";
 }
 
 // src/components/trends/labels.ts
@@ -5555,13 +5836,2058 @@ function placeLabels(items, opts = { minX: 0, maxX: Infinity }) {
   return { placed, hidden };
 }
 
-// src/components/trends/DayChart.tsx
-var M = { left: 44, right: 16 };
+// demo/chart.tsx
+var margin = { top: 20, right: 16, bottom: 8, left: 44 };
 var LABEL_ROWS = 2;
+var LABEL_ROW_HEIGHT = 11;
+var LABEL_ZONE = LABEL_ROWS * LABEL_ROW_HEIGHT + 2;
+var MARKER_ZONE = 30;
+var TREATMENT_LANE_HEIGHT = LABEL_ZONE + MARKER_ZONE;
+var BASAL_CHART_HEIGHT = 60;
+var BASAL_GAP = 4;
+var BASAL_MARGIN_BOTTOM = 32;
+var Y_MIN = 40;
+function basalTop(basals, x2) {
+  return Math.ceil(
+    Math.max(
+      3,
+      ...x2.map((r) => r.value ?? 0),
+      ...basals.map((b) => b.rate ?? b.absolute ?? 0),
+    ),
+  );
+}
+function chartTop(readings, forecasts, predictions, reference) {
+  return Math.max(
+    350,
+    reference?.value ?? 0,
+    readings.reduce((max, r) => Math.max(max, r.sgv), 0),
+    ...(forecasts ?? [{ points: predictions }]).flatMap((f) =>
+      f.points.map((p) => Math.max(p.sgv, p.confidence.high)),
+    ),
+  );
+}
+var bisectDate = bisector((d) => d.date).left;
+function getStrokeColor(sgv) {
+  if (sgv < GLUCOSE_RANGES.URGENT_LOW) return "var(--glucose-urgent-low)";
+  if (sgv < GLUCOSE_RANGES.LOW) return "var(--glucose-low)";
+  if (sgv <= GLUCOSE_RANGES.TARGET_HIGH) return "var(--glucose-in-range)";
+  if (sgv <= GLUCOSE_RANGES.HIGH) return "var(--glucose-high)";
+  return "var(--glucose-urgent-high)";
+}
+function treatmentTime2(t) {
+  return t.mills || new Date(t.created_at).getTime();
+}
+function Chart({
+  readings,
+  boluses = [],
+  carbs = [],
+  basals = [],
+  x2Basals,
+  predictions = [],
+  forecasts,
+  controlIq = null,
+  width,
+  height,
+}) {
+  const { showTooltip, hideTooltip, tooltipData, tooltipOpen } = useTooltip();
+  const mousePos = useRef4({ x: 0, y: 0 });
+  const [tooltipPos, setTooltipPos] = useState8({ x: 0, y: 0 });
+  const innerWidth = width - margin.left - margin.right;
+  const totalHeight = height;
+  const glucoseHeight =
+    totalHeight -
+    margin.top -
+    TREATMENT_LANE_HEIGHT -
+    BASAL_GAP -
+    BASAL_CHART_HEIGHT -
+    BASAL_MARGIN_BOTTOM -
+    margin.bottom;
+  const sorted = useMemo3(
+    () => [...readings].sort((a, b) => a.date - b.date),
+    [readings],
+  );
+  const series = useMemo3(
+    () =>
+      forecasts ??
+      (predictions.length
+        ? [
+            {
+              key: "forecast",
+              color: "var(--prediction-line, oklch(0.7 0.15 250))",
+              dash: "6,4",
+              points: predictions,
+            },
+          ]
+        : []),
+    [forecasts, predictions],
+  );
+  const xScale = useMemo3(() => {
+    if (sorted.length === 0)
+      return scaleTime({
+        domain: [/* @__PURE__ */ new Date(), /* @__PURE__ */ new Date()],
+        range: [0, innerWidth],
+      });
+    const dataEnd = Math.max(
+      sorted[sorted.length - 1].date,
+      ...x2Basals.map((row) => Date.parse(row.measured)),
+      ...boluses
+        .filter((row) => row.enteredBy === "clearsugar2-x2")
+        .map(treatmentTime2),
+    );
+    const domainEnd = Math.max(
+      dataEnd,
+      ...series
+        .filter((s) => s.points.length)
+        .map((s) => s.points[s.points.length - 1].timestamp),
+      ...(controlIq ? [controlIq.target] : []),
+    );
+    return scaleTime({
+      domain: [new Date(sorted[0].date), new Date(domainEnd)],
+      range: [0, innerWidth],
+    });
+  }, [sorted, series, controlIq, innerWidth, x2Basals, boluses]);
+  const [firstTick, lastTick] = xScale.domain();
+  const showDates = +lastTick - +firstTick >= 48 * 36e5;
+  const tickFormat = new Intl.DateTimeFormat(
+    void 0,
+    showDates
+      ? { timeZone: "America/New_York", month: "short", day: "numeric" }
+      : { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" },
+  );
+  const Y_MAX2 = chartTop(readings, forecasts, predictions, controlIq);
+  const maxRate = basalTop(basals, x2Basals);
+  const yScale = useMemo3(
+    () =>
+      scaleLinear({
+        domain: [Y_MIN, Y_MAX2],
+        range: [glucoseHeight, 0],
+        nice: true,
+      }),
+    [glucoseHeight, Y_MAX2],
+  );
+  const maxBolus = useMemo3(
+    () => Math.max(...boluses.map((b) => b.insulin || 0), 1),
+    [boluses],
+  );
+  const placedLabels = useMemo3(() => {
+    const merged = mergeMarkers(
+      boluses.map((b) => ({
+        id: b._id,
+        ms: treatmentTime2(b),
+        units: b.insulin || 0,
+        carbs: b.carbs,
+      })),
+      carbs.map((c) => ({
+        id: c._id,
+        ms: treatmentTime2(c),
+        grams: c.carbs || 0,
+      })),
+    );
+    const items = merged
+      .filter((m) => (m.units ?? 0) >= 0.05 || (m.carbs ?? 0) > 0)
+      .map((m) => ({
+        id: m.id,
+        x: xScale(new Date(m.ms)),
+        text: markerText(m.units, m.carbs),
+        units: m.units,
+        carbs: m.carbs,
+      }))
+      .filter((it) => it.x >= 0 && it.x <= innerWidth);
+    return placeLabels(items, {
+      minX: 0,
+      maxX: innerWidth,
+      maxRows: LABEL_ROWS,
+    }).placed;
+  }, [boluses, carbs, xScale, innerWidth]);
+  const handleMouseMove = (event) => {
+    const point = localPoint(event);
+    if (!point) return;
+    const x0 = xScale.invert(point.x - margin.left).getTime();
+    const idx = bisectDate(sorted, x0, 1);
+    const d0 = sorted[idx - 1];
+    const d1 = sorted[idx];
+    if (!d0) return;
+    const d = d1 && x0 - d0.date > d1.date - x0 ? d1 : d0;
+    mousePos.current = { x: event.clientX, y: event.clientY };
+    setTooltipPos({ x: event.clientX, y: event.clientY });
+    showTooltip({
+      tooltipData: { kind: "glucose", data: d },
+      tooltipLeft: xScale(new Date(d.date)),
+      tooltipTop: yScale(d.sgv),
+    });
+  };
+  if (sorted.length === 0) {
+    return (
+      <div
+        className="flex items-center justify-center text-[var(--text-secondary)]"
+        style={{ height }}
+      >
+        No glucose data for this period
+      </div>
+    );
+  }
+  return (
+    <div className="relative">
+      <svg
+        className="cs-plot"
+        style={{ maxWidth: "none" }}
+        viewBox={`0 0 ${width} ${height}`}
+        width={width}
+        height={height}
+      >
+        {/* Treatment lane (top area for bolus/carb markers) */}
+        <Group left={margin.left} top={margin.top}>
+          {/* Bolus markers — blue bars dropping down from top */}
+          {boluses.map((b, i) => {
+            const x2 = xScale(new Date(treatmentTime2(b)));
+            const units = b.insulin || 0;
+            const barH = Math.max(4, (units / maxBolus) * (MARKER_ZONE - 4));
+            return (
+              <g
+                key={`bolus-${i}`}
+                onMouseEnter={(e) => {
+                  setTooltipPos({ x: e.clientX, y: e.clientY });
+                  showTooltip({
+                    tooltipData: { kind: "bolus", data: b },
+                    tooltipLeft: x2,
+                    tooltipTop: 0,
+                  });
+                }}
+                onMouseLeave={hideTooltip}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTooltipPos({ x: e.clientX, y: e.clientY });
+                  showTooltip({
+                    tooltipData: { kind: "bolus", data: b },
+                    tooltipLeft: x2,
+                    tooltipTop: 0,
+                  });
+                }}
+                style={{ cursor: "pointer" }}
+              >
+                {/* Invisible hit area for easier tap/click */}
+                <rect
+                  x={x2 - 12}
+                  y={0}
+                  width={24}
+                  height={TREATMENT_LANE_HEIGHT}
+                  fill="transparent"
+                />
+                <Bar
+                  x={x2 - 3}
+                  y={TREATMENT_LANE_HEIGHT - barH}
+                  width={6}
+                  height={barH}
+                  fill="var(--insulin-blue)"
+                  rx={2}
+                  opacity={0.85}
+                />
+              </g>
+            );
+          })}
+
+          {/* Carb markers — amber circles */}
+          {carbs.map((c, i) => {
+            const x2 = xScale(new Date(treatmentTime2(c)));
+            const grams = c.carbs || 0;
+            const r = Math.max(4, Math.min(12, Math.sqrt(grams) * 1.8));
+            return (
+              <g
+                key={`carb-${i}`}
+                onMouseEnter={(e) => {
+                  setTooltipPos({ x: e.clientX, y: e.clientY });
+                  showTooltip({
+                    tooltipData: { kind: "carb", data: c },
+                    tooltipLeft: x2,
+                    tooltipTop: 0,
+                  });
+                }}
+                onMouseLeave={hideTooltip}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setTooltipPos({ x: e.clientX, y: e.clientY });
+                  showTooltip({
+                    tooltipData: { kind: "carb", data: c },
+                    tooltipLeft: x2,
+                    tooltipTop: 0,
+                  });
+                }}
+                style={{ cursor: "pointer" }}
+              >
+                {/* Invisible hit area for easier tap/click */}
+                <circle
+                  cx={x2}
+                  cy={TREATMENT_LANE_HEIGHT - 8}
+                  r={Math.max(r + 8, 16)}
+                  fill="transparent"
+                />
+                <circle
+                  cx={x2}
+                  cy={TREATMENT_LANE_HEIGHT - 8}
+                  r={r}
+                  fill="var(--carb-amber)"
+                  opacity={0.7}
+                  stroke="var(--carb-amber)"
+                  strokeWidth={1}
+                  strokeOpacity={0.3}
+                />
+              </g>
+            );
+          })}
+
+          {/* One label per moment (a bolus and its carbs read "7.2 U · 36 g"), offset into rows so labels never collide */}
+          {placedLabels.map((l) => (
+            <text
+              key={`label-${l.id}`}
+              x={(l.left + l.right) / 2}
+              y={LABEL_ZONE - 2 - l.row * LABEL_ROW_HEIGHT}
+              textAnchor="middle"
+              fill={
+                l.units !== void 0 ? "var(--insulin-blue)" : "var(--carb-amber)"
+              }
+              fontSize={9}
+              fontFamily="var(--font-geist-mono)"
+              pointerEvents="none"
+            >
+              {l.text}
+            </text>
+          ))}
+
+          {/* Divider line between treatment lane and glucose chart */}
+          <line
+            x1={0}
+            x2={innerWidth}
+            y1={TREATMENT_LANE_HEIGHT}
+            y2={TREATMENT_LANE_HEIGHT}
+            stroke="var(--border)"
+            strokeWidth={0.5}
+          />
+        </Group>
+
+        {/* Glucose chart area */}
+        <Group left={margin.left} top={margin.top + TREATMENT_LANE_HEIGHT}>
+          {/* Target range band (70-180) */}
+          <rect
+            x={0}
+            y={yScale(GLUCOSE_RANGES.TARGET_HIGH)}
+            width={innerWidth}
+            height={
+              yScale(GLUCOSE_RANGES.TARGET_LOW) -
+              yScale(GLUCOSE_RANGES.TARGET_HIGH)
+            }
+            fill="var(--range-band)"
+          />
+
+          {/* Threshold lines */}
+          <line
+            x1={0}
+            x2={innerWidth}
+            y1={yScale(GLUCOSE_RANGES.URGENT_LOW)}
+            y2={yScale(GLUCOSE_RANGES.URGENT_LOW)}
+            stroke="var(--glucose-urgent-low)"
+            strokeWidth={1}
+            strokeDasharray="4,4"
+            opacity={0.4}
+          />
+          <line
+            x1={0}
+            x2={innerWidth}
+            y1={yScale(GLUCOSE_RANGES.HIGH)}
+            y2={yScale(GLUCOSE_RANGES.HIGH)}
+            stroke="var(--glucose-high)"
+            strokeWidth={1}
+            strokeDasharray="4,4"
+            opacity={0.3}
+          />
+
+          {/* Grid */}
+          <GridRows
+            scale={yScale}
+            width={innerWidth}
+            stroke="var(--grid-line)"
+            numTicks={6}
+          />
+
+          {/* Glucose line — color-coded by range */}
+          {(() => {
+            const segments = [];
+            let currentColor = "";
+            let currentSegment = [];
+            for (const d of sorted) {
+              if (
+                currentSegment.length &&
+                d.date - currentSegment[currentSegment.length - 1].date > 45e4
+              ) {
+                segments.push({ data: currentSegment, color: currentColor });
+                currentSegment = [];
+              }
+              const color2 = getStrokeColor(d.sgv);
+              if (color2 !== currentColor && currentSegment.length > 0) {
+                segments.push({
+                  data: [...currentSegment],
+                  color: currentColor,
+                });
+                currentSegment = [currentSegment[currentSegment.length - 1]];
+              }
+              currentSegment.push(d);
+              currentColor = color2;
+            }
+            if (currentSegment.length > 0) {
+              segments.push({ data: currentSegment, color: currentColor });
+            }
+            return segments.map((seg, i) => (
+              <LinePath
+                key={`seg-${i}`}
+                data={seg.data}
+                x={(d) => xScale(new Date(d.date))}
+                y={(d) => yScale(Math.min(Math.max(d.sgv, Y_MIN), Y_MAX2))}
+                stroke={seg.color}
+                strokeWidth={2.5}
+                curve={curveMonotoneX}
+                strokeLinecap="round"
+              />
+            ));
+          })()}
+
+          {/* Color dots at each reading */}
+          {sorted.map((d) => (
+            <circle
+              key={d._id}
+              cx={xScale(new Date(d.date))}
+              cy={yScale(Math.min(Math.max(d.sgv, Y_MIN), Y_MAX2))}
+              r={2.5}
+              fill={getStrokeColor(d.sgv)}
+              opacity={0.9}
+            />
+          ))}
+
+          {/* Forecast lines, with the confidence band when one forecast is drawn, and Control-IQ's reference */}
+          {(series.length > 0 || controlIq) &&
+            sorted.length > 0 &&
+            (() => {
+              const lastReading = sorted[sorted.length - 1];
+              const clampY = (v) =>
+                yScale(Math.min(Math.max(v, Y_MIN), Y_MAX2));
+              const anchor = {
+                timestamp: lastReading.date,
+                sgv: lastReading.sgv,
+                confidence: { low: lastReading.sgv, high: lastReading.sgv },
+              };
+              const futureX = xScale(new Date(lastReading.date));
+              const LOW_CONF_MIN = 120;
+              const offsetMin = (ts) => (ts - lastReading.date) / 6e4;
+              const bandPath = (pts) =>
+                [
+                  ...pts.map(
+                    (p, i) =>
+                      `${i === 0 ? "M" : "L"} ${xScale(new Date(p.timestamp))} ${clampY(p.confidence.high)}`,
+                  ),
+                  ...pts
+                    .slice()
+                    .reverse()
+                    .map(
+                      (p) =>
+                        `L ${xScale(new Date(p.timestamp))} ${clampY(p.confidence.low)}`,
+                    ),
+                  "Z",
+                ].join(" ");
+              const farStarts = [];
+              return (
+                <>
+                  {/* Subtle future zone overlay */}
+                  <rect
+                    x={futureX}
+                    y={0}
+                    width={Math.max(0, innerWidth - futureX)}
+                    height={glucoseHeight}
+                    fill="var(--text-secondary)"
+                    opacity={0.03}
+                  />
+
+                  {series.map((fc) => {
+                    if (!fc.points.length) return null;
+                    const predData = [anchor, ...fc.points];
+                    let splitIdx = predData.length;
+                    for (let i = 0; i < predData.length; i++) {
+                      if (offsetMin(predData[i].timestamp) >= LOW_CONF_MIN) {
+                        splitIdx = i;
+                        break;
+                      }
+                    }
+                    const hasFar = splitIdx < predData.length;
+                    const nearData = predData.slice(
+                      0,
+                      hasFar ? splitIdx + 1 : predData.length,
+                    );
+                    const farData = hasFar ? predData.slice(splitIdx - 1) : [];
+                    if (hasFar)
+                      farStarts.push(
+                        xScale(new Date(predData[splitIdx].timestamp)),
+                      );
+                    const last = fc.points[fc.points.length - 1];
+                    const faded = offsetMin(last.timestamp) >= LOW_CONF_MIN;
+                    return (
+                      <g key={fc.key} data-forecast={fc.key}>
+                        {fc.band && (
+                          <>
+                            <path
+                              d={bandPath(nearData)}
+                              fill={fc.color}
+                              opacity={0.18}
+                            />
+                            {hasFar && (
+                              <path
+                                d={bandPath(farData)}
+                                fill={fc.color}
+                                opacity={0.07}
+                              />
+                            )}
+                          </>
+                        )}
+                        <LinePath
+                          data={nearData}
+                          x={(d) => xScale(new Date(d.timestamp))}
+                          y={(d) => clampY(d.sgv)}
+                          stroke={fc.color}
+                          strokeWidth={2}
+                          strokeDasharray={fc.dash}
+                          curve={curveMonotoneX}
+                          strokeLinecap="round"
+                          opacity={0.85}
+                        />
+                        {hasFar && (
+                          <LinePath
+                            data={farData}
+                            x={(d) => xScale(new Date(d.timestamp))}
+                            y={(d) => clampY(d.sgv)}
+                            stroke={fc.color}
+                            strokeWidth={1.5}
+                            strokeDasharray="2,4"
+                            curve={curveMonotoneX}
+                            strokeLinecap="round"
+                            opacity={0.35}
+                          />
+                        )}
+                        <circle
+                          cx={xScale(new Date(last.timestamp))}
+                          cy={clampY(last.sgv)}
+                          r={4}
+                          fill={fc.color}
+                          stroke="var(--background)"
+                          strokeWidth={1.5}
+                          opacity={faded ? 0.4 : 0.95}
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {/* Control-IQ: dotted reference to an open marker at its own +30 point */}
+                  {controlIq && (
+                    <g data-forecast="controliq">
+                      <line
+                        x1={futureX}
+                        y1={clampY(lastReading.sgv)}
+                        x2={xScale(new Date(controlIq.target))}
+                        y2={clampY(controlIq.value)}
+                        stroke="var(--forecast-controliq)"
+                        strokeWidth={1.75}
+                        strokeDasharray="1,4"
+                        strokeLinecap="round"
+                      />
+                      <circle
+                        cx={xScale(new Date(controlIq.target))}
+                        cy={clampY(controlIq.value)}
+                        r={4.5}
+                        fill="var(--background)"
+                        stroke="var(--forecast-controliq)"
+                        strokeWidth={2}
+                      />
+                    </g>
+                  )}
+
+                  {/* Low-confidence caption at the earliest >=2h boundary */}
+                  {farStarts.length > 0 && (
+                    <text
+                      x={Math.min(...farStarts) + 4}
+                      y={10}
+                      fill="var(--text-secondary)"
+                      fontSize={9}
+                      fontFamily="var(--font-geist-mono)"
+                      opacity={0.6}
+                    >
+                      ≥2 h: low confidence
+                    </text>
+                  )}
+                </>
+              );
+            })()}
+
+          {/* Axes */}
+          <AxisLeft
+            scale={yScale}
+            numTicks={6}
+            stroke="var(--border)"
+            tickStroke="var(--border)"
+            tickLabelProps={() => ({
+              fill: "var(--text-secondary)",
+              fontSize: 11,
+              fontFamily: "var(--font-geist-mono)",
+              textAnchor: "end",
+              dx: -4,
+              dy: 3,
+            })}
+          />
+          {/* Tooltip hover zone */}
+          <rect
+            width={innerWidth}
+            height={glucoseHeight}
+            fill="transparent"
+            onMouseMove={handleMouseMove}
+            onMouseLeave={hideTooltip}
+          />
+
+          {/* Tooltip crosshair */}
+          {tooltipOpen && tooltipData?.kind === "glucose" && (
+            <>
+              <line
+                x1={xScale(new Date(tooltipData.data.date))}
+                x2={xScale(new Date(tooltipData.data.date))}
+                y1={0}
+                y2={glucoseHeight}
+                stroke="var(--text-secondary)"
+                strokeWidth={1}
+                strokeDasharray="2,2"
+                opacity={0.5}
+              />
+              <circle
+                cx={xScale(new Date(tooltipData.data.date))}
+                cy={yScale(
+                  Math.min(Math.max(tooltipData.data.sgv, Y_MIN), Y_MAX2),
+                )}
+                r={5}
+                fill={getStrokeColor(tooltipData.data.sgv)}
+                stroke="var(--background)"
+                strokeWidth={2}
+              />
+            </>
+          )}
+        </Group>
+
+        {/* ── Basal Rate Panel (separate Y-axis: U/hr) ── */}
+        <Group
+          left={margin.left}
+          top={margin.top + TREATMENT_LANE_HEIGHT + glucoseHeight + BASAL_GAP}
+        >
+          {/* Basal panel background */}
+          <rect
+            x={0}
+            y={0}
+            width={innerWidth}
+            height={BASAL_CHART_HEIGHT}
+            fill="var(--bg-surface)"
+            opacity={0.5}
+          />
+
+          {/* Basal rate stepped area + step line */}
+          {basals.length > 0 &&
+            (() => {
+              const sortedBasals = [...basals].sort(
+                (a, b) => treatmentTime2(a) - treatmentTime2(b),
+              );
+              return sortedBasals.map((b, i) => {
+                const rate = b.rate ?? b.absolute;
+                if (rate == null) return null;
+                const start2 = treatmentTime2(b);
+                const end2 = Math.min(
+                  sorted[sorted.length - 1].date,
+                  start2 + Math.max(0, b.duration ?? 0) * 6e4,
+                  sortedBasals[i + 1]
+                    ? treatmentTime2(sortedBasals[i + 1])
+                    : Infinity,
+                );
+                const x2 = xScale(new Date(start2)),
+                  stop = xScale(new Date(end2));
+                const y = BASAL_CHART_HEIGHT * (1 - rate / maxRate);
+                return end2 <= start2 ? (
+                  <circle
+                    key={i}
+                    cx={x2}
+                    cy={y}
+                    r={2}
+                    fill="var(--insulin-blue)"
+                  />
+                ) : (
+                  <g key={i}>
+                    <rect
+                      x={x2}
+                      width={stop - x2}
+                      y={y}
+                      height={BASAL_CHART_HEIGHT - y}
+                      fill="var(--insulin-blue)"
+                      opacity={0.35}
+                    />
+                    <line
+                      x1={x2}
+                      x2={stop}
+                      y1={y}
+                      y2={y}
+                      stroke="var(--insulin-blue)"
+                      strokeWidth={1.5}
+                    />
+                  </g>
+                );
+              });
+            })()}
+
+          {/* Basal Y-axis label */}
+          <text
+            x={-8}
+            y={-12}
+            textAnchor="end"
+            dominantBaseline="central"
+            fill="var(--text-secondary)"
+            fontSize={10}
+            fontFamily="var(--font-geist-mono)"
+          >
+            U/hr
+          </text>
+
+          {/* Basal Y-axis ticks */}
+          {[0, maxRate / 3, (maxRate * 2) / 3, maxRate].map((rate) => {
+            const y =
+              BASAL_CHART_HEIGHT - (rate / maxRate) * BASAL_CHART_HEIGHT;
+            return (
+              <g key={`basal-tick-${rate}`}>
+                <line
+                  x1={0}
+                  x2={innerWidth}
+                  y1={y}
+                  y2={y}
+                  stroke="var(--grid-line)"
+                  strokeWidth={0.5}
+                />
+                <text
+                  x={-4}
+                  y={y}
+                  textAnchor="end"
+                  dominantBaseline="central"
+                  fill="var(--text-secondary)"
+                  fontSize={9}
+                  fontFamily="var(--font-geist-mono)"
+                  opacity={0.6}
+                >
+                  {Number(rate.toFixed(1))}
+                </text>
+              </g>
+            );
+          })}
+          {x2Basals.map((row) => {
+            const time2 = new Date(row.measured);
+            const x2 = xScale(time2);
+            if (row.value === null || x2 < 0 || x2 > innerWidth) return null;
+            return (
+              <circle
+                key={row.identifier}
+                cx={x2}
+                cy={BASAL_CHART_HEIGHT * (1 - row.value / maxRate)}
+                r={2.4}
+                fill="#60a5fa"
+                stroke="var(--bg-surface)"
+                strokeWidth={0.7}
+              >
+                <title>{`${row.value.toFixed(2)} U/h \xB7 X2 \xB7 ${time2.toLocaleTimeString([], { timeZone: "America/New_York", hour: "numeric", minute: "2-digit" })}`}</title>
+              </circle>
+            );
+          })}
+
+          {/* X-axis (shared time axis at bottom of basal panel) */}
+          <AxisBottom
+            scale={xScale}
+            top={BASAL_CHART_HEIGHT}
+            numTicks={Math.max(3, Math.floor(innerWidth / 78))}
+            tickFormat={(value) => tickFormat.format(value)}
+            stroke="var(--border)"
+            tickStroke="var(--border)"
+            tickLabelProps={() => ({
+              fill: "var(--text-secondary)",
+              fontSize: 11,
+              fontFamily: "var(--font-geist-mono)",
+              textAnchor: "middle",
+              dy: 4,
+            })}
+          />
+        </Group>
+      </svg>
+
+      {/* Tooltip — rendered as portal to avoid scroll container clipping */}
+      {tooltipOpen &&
+        tooltipData &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="fixed z-50 pointer-events-none bg-[var(--bg-elevated)] border border-[var(--border)] rounded-lg shadow-xl px-3 py-2"
+            style={{
+              left: tooltipPos.x + 12,
+              top: tooltipPos.y - 8,
+              color: "var(--foreground)",
+              fontSize: 13,
+              fontFamily: "var(--font-geist-sans)",
+            }}
+          >
+            {tooltipData.kind === "glucose" && (
+              <>
+                <div className="flex items-baseline gap-2">
+                  <span
+                    className={`text-lg font-semibold tabular-nums ${glucoseColorClass(tooltipData.data.sgv)}`}
+                  >
+                    {tooltipData.data.sgv}
+                  </span>
+                  <span className="text-[var(--text-secondary)]">
+                    {TREND_ARROWS[tooltipData.data.direction]}
+                  </span>
+                </div>
+                <div className="text-xs text-[var(--text-secondary)] font-[family-name:var(--font-geist-mono)]">
+                  {new Date(tooltipData.data.date).toLocaleTimeString([], {
+                    timeZone: "America/New_York",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </div>
+              </>
+            )}
+            {tooltipData.kind === "bolus" && (
+              <>
+                <div className="flex items-baseline gap-1">
+                  <span className="text-lg font-semibold tabular-nums text-[var(--insulin-blue)]">
+                    {tooltipData.data.insulin}U
+                  </span>
+                  <span className="text-xs text-[var(--text-secondary)]">
+                    {tooltipData.data.enteredBy === "clearsugar2-x2"
+                      ? "confirmed X2 bolus"
+                      : "bolus"}
+                  </span>
+                </div>
+                {stoppedBolusLabel(tooltipData.data) && (
+                  <div className="text-xs font-medium text-[var(--carb-amber)]">
+                    {stoppedBolusLabel(tooltipData.data)}
+                  </div>
+                )}
+                <div className="text-xs text-[var(--text-secondary)] font-[family-name:var(--font-geist-mono)]">
+                  {new Date(
+                    treatmentTime2(tooltipData.data),
+                  ).toLocaleTimeString([], {
+                    timeZone: "America/New_York",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </div>
+              </>
+            )}
+            {tooltipData.kind === "carb" && (
+              <>
+                <div className="flex items-baseline gap-1">
+                  <span className="text-lg font-semibold tabular-nums text-[var(--carb-amber)]">
+                    {tooltipData.data.carbs}g
+                  </span>
+                  <span className="text-xs text-[var(--text-secondary)]">
+                    carbs
+                  </span>
+                </div>
+                {stoppedBolusLabel(tooltipData.data) && (
+                  <div className="text-xs font-medium text-[var(--carb-amber)]">
+                    {stoppedBolusLabel(tooltipData.data)}
+                  </div>
+                )}
+                <div className="text-xs text-[var(--text-secondary)] font-[family-name:var(--font-geist-mono)]">
+                  {new Date(
+                    treatmentTime2(tooltipData.data),
+                  ).toLocaleTimeString([], {
+                    timeZone: "America/New_York",
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </div>
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
+    </div>
+  );
+}
+var MIN_PX_PER_HOUR = 80;
+function GlucoseChart2({
+  readings,
+  boluses = [],
+  carbs = [],
+  basals = [],
+  x2Basals = [],
+  predictions = [],
+  forecasts,
+  controlIq = null,
+  height = 440,
+}) {
+  return (
+    <>
+      <ParentSize>
+        {({ width: containerWidth }) => {
+          if (containerWidth <= 0) return null;
+          const sorted = [...readings].sort((a, b) => a.date - b.date);
+          const dataEnd = sorted.at(-1)?.date ?? 0;
+          const predEnd = Math.max(
+            dataEnd,
+            ...(forecasts ?? [{ points: predictions }])
+              .filter((f) => f.points.length)
+              .map((f) => f.points[f.points.length - 1].timestamp),
+            ...(controlIq ? [controlIq.target] : []),
+          );
+          const hoursSpan =
+            sorted.length > 1
+              ? (Math.max(dataEnd, predEnd) - sorted[0].date) / 36e5
+              : 3;
+          const minWidth =
+            hoursSpan >= 48
+              ? containerWidth
+              : Math.max(
+                  containerWidth,
+                  hoursSpan * MIN_PX_PER_HOUR + margin.left + margin.right,
+                );
+          const isScrollable = minWidth > containerWidth;
+          const glucoseHeight =
+            height -
+            margin.top -
+            TREATMENT_LANE_HEIGHT -
+            BASAL_GAP -
+            BASAL_CHART_HEIGHT -
+            BASAL_MARGIN_BOTTOM -
+            margin.bottom;
+          const maxRate = basalTop(basals, x2Basals);
+          const Y_MAX2 = chartTop(readings, forecasts, predictions, controlIq);
+          const yScale = scaleLinear({
+            domain: [Y_MIN, Y_MAX2],
+            range: [glucoseHeight, 0],
+            nice: true,
+          });
+          return (
+            <div className="relative">
+              {/* Sticky Y-axis overlay — stays fixed when scrolling */}
+              {isScrollable && (
+                <svg
+                  width={margin.left}
+                  height={height}
+                  className="absolute left-0 top-0 z-[5] pointer-events-none"
+                  style={{ background: "var(--bg-surface)" }}
+                >
+                  <Group
+                    left={margin.left - 1}
+                    top={margin.top + TREATMENT_LANE_HEIGHT}
+                  >
+                    <AxisLeft
+                      scale={yScale}
+                      numTicks={6}
+                      stroke="var(--border)"
+                      tickStroke="var(--border)"
+                      tickLabelProps={() => ({
+                        fill: "var(--text-secondary)",
+                        fontSize: 11,
+                        fontFamily: "var(--font-geist-mono)",
+                        textAnchor: "end",
+                        dx: -4,
+                        dy: 3,
+                      })}
+                    />
+                  </Group>
+                  {/* Basal Y-axis label */}
+                  <Group
+                    left={margin.left - 1}
+                    top={
+                      margin.top +
+                      TREATMENT_LANE_HEIGHT +
+                      glucoseHeight +
+                      BASAL_GAP
+                    }
+                  >
+                    <text
+                      x={-8}
+                      y={-12}
+                      textAnchor="end"
+                      dominantBaseline="central"
+                      fill="var(--text-secondary)"
+                      fontSize={10}
+                      fontFamily="var(--font-geist-mono)"
+                    >
+                      U/hr
+                    </text>
+                    {[0, 1, 2, 3].map((i) => (
+                      <text
+                        key={i}
+                        x={-4}
+                        y={BASAL_CHART_HEIGHT * (1 - i / 3)}
+                        textAnchor="end"
+                        dominantBaseline="central"
+                        fill="var(--text-secondary)"
+                        fontSize={10}
+                      >
+                        {Number(((i * maxRate) / 3).toFixed(1))}
+                      </text>
+                    ))}
+                  </Group>
+                </svg>
+              )}
+              <div
+                ref={(element) => {
+                  if (element) element.scrollLeft = element.scrollWidth;
+                }}
+                className={`${isScrollable ? "overflow-x-auto" : ""}`}
+                style={{
+                  WebkitOverflowScrolling: "touch",
+                  scrollbarWidth: "thin",
+                  scrollbarColor: "var(--border) transparent",
+                }}
+              >
+                <Chart
+                  readings={readings}
+                  boluses={boluses}
+                  carbs={carbs}
+                  basals={basals}
+                  x2Basals={x2Basals}
+                  predictions={predictions}
+                  forecasts={forecasts}
+                  controlIq={controlIq}
+                  width={minWidth}
+                  height={height}
+                />
+              </div>
+            </div>
+          );
+        }}
+      </ParentSize>
+      {(boluses.length > 0 || carbs.length > 0) && (
+        <details className="text-xs p-2">
+          <summary>
+            Treatment times and amounts · marker sizes are approximate
+          </summary>
+          <ol>
+            {[
+              ...boluses.map((b) => ({
+                t: treatmentTime2(b),
+                label: (b.insulin ?? 0) + " U",
+              })),
+              ...carbs.map((c) => ({
+                t: treatmentTime2(c),
+                label: (c.carbs ?? 0) + " g",
+              })),
+            ]
+              .sort((a, b) => a.t - b.t)
+              .map((item, i) => (
+                <li key={i}>
+                  {new Date(item.t).toLocaleString("en-US", {
+                    timeZone: "America/New_York",
+                  })}{" "}
+                  · {item.label}
+                </li>
+              ))}
+          </ol>
+        </details>
+      )}
+    </>
+  );
+}
+
+// demo/patterns.tsx
+import { useMemo as useMemo5, useState as useState10 } from "react";
+
+// src/lib/trends.ts
+function computeAGP(readings) {
+  const buckets = /* @__PURE__ */ new Map();
+  for (let m = 0; m < 1440; m += 30) {
+    buckets.set(m, []);
+  }
+  for (const r of readings) {
+    const d = new Date(r.date);
+    const mins = localHour(d) * 60 + d.getMinutes();
+    const slot = Math.floor(mins / 30) * 30;
+    buckets.get(slot)?.push(r.sgv);
+  }
+  const slots = [];
+  for (const [minuteOfDay, values] of buckets) {
+    if (values.length === 0) {
+      slots.push({
+        minuteOfDay,
+        p10: 0,
+        p25: 0,
+        p50: 0,
+        p75: 0,
+        p90: 0,
+        count: 0,
+      });
+      continue;
+    }
+    values.sort((a, b) => a - b);
+    slots.push({
+      minuteOfDay,
+      p10: percentile2(values, 0.1),
+      p25: percentile2(values, 0.25),
+      p50: percentile2(values, 0.5),
+      p75: percentile2(values, 0.75),
+      p90: percentile2(values, 0.9),
+      count: values.length,
+    });
+  }
+  return slots.sort((a, b) => a.minuteOfDay - b.minuteOfDay);
+}
+
+// src/components/charts/AGPChart.tsx
+import { useMemo as useMemo4 } from "react";
+import { AreaClosed, LinePath as LinePath2 } from "@visx/shape";
+import { scaleLinear as scaleLinear2 } from "@visx/scale";
+import { AxisBottom as AxisBottom2, AxisLeft as AxisLeft2 } from "@visx/axis";
+import { GridRows as GridRows2 } from "@visx/grid";
+import { Group as Group2 } from "@visx/group";
+import { curveMonotoneX as curveMonotoneX2 } from "@visx/curve";
+import { ParentSize as ParentSize2 } from "@visx/responsive";
+var margin2 = { top: 16, right: 16, bottom: 40, left: 44 };
+var Y_MIN2 = 40;
+var Y_MAX = 350;
+var TIME_LABELS = [
+  { min: 0, label: "12a" },
+  { min: 180, label: "3a" },
+  { min: 360, label: "6a" },
+  { min: 540, label: "9a" },
+  { min: 720, label: "12p" },
+  { min: 900, label: "3p" },
+  { min: 1080, label: "6p" },
+  { min: 1260, label: "9p" },
+  { min: 1440, label: "" },
+];
+function Chart2({ slots, width, height }) {
+  const innerWidth = width - margin2.left - margin2.right;
+  const innerHeight = height - margin2.top - margin2.bottom;
+  const validSlots = useMemo4(() => slots.filter((s) => s.count > 0), [slots]);
+  const xScale = useMemo4(
+    () => scaleLinear2({ domain: [0, 1440], range: [0, innerWidth] }),
+    [innerWidth],
+  );
+  const yScale = useMemo4(
+    () =>
+      scaleLinear2({
+        domain: [Y_MIN2, Y_MAX],
+        range: [innerHeight, 0],
+        nice: true,
+      }),
+    [innerHeight],
+  );
+  if (validSlots.length < 4) {
+    return (
+      <div
+        className="flex items-center justify-center text-[var(--text-secondary)]"
+        style={{ height }}
+      >
+        Not enough data for AGP profile (need at least 7 days)
+      </div>
+    );
+  }
+  return (
+    <svg width={width} height={height}>
+      <Group2 left={margin2.left} top={margin2.top}>
+        {/* Target range band */}
+        <rect
+          x={0}
+          y={yScale(GLUCOSE_RANGES.TARGET_HIGH)}
+          width={innerWidth}
+          height={
+            yScale(GLUCOSE_RANGES.TARGET_LOW) -
+            yScale(GLUCOSE_RANGES.TARGET_HIGH)
+          }
+          fill="var(--range-band)"
+        />
+
+        <GridRows2
+          scale={yScale}
+          width={innerWidth}
+          stroke="var(--grid-line)"
+          numTicks={6}
+        />
+
+        {/* P10-P90 band (lightest) */}
+        <AreaClosed
+          data={validSlots}
+          x={(d) => xScale(d.minuteOfDay)}
+          y0={(d) => yScale(Math.min(d.p10, Y_MAX))}
+          y1={(d) => yScale(Math.min(d.p90, Y_MAX))}
+          yScale={yScale}
+          curve={curveMonotoneX2}
+          fill="var(--accent)"
+          opacity={0.08}
+        />
+
+        {/* P25-P75 band (medium) */}
+        <AreaClosed
+          data={validSlots}
+          x={(d) => xScale(d.minuteOfDay)}
+          y0={(d) => yScale(Math.min(d.p25, Y_MAX))}
+          y1={(d) => yScale(Math.min(d.p75, Y_MAX))}
+          yScale={yScale}
+          curve={curveMonotoneX2}
+          fill="var(--accent)"
+          opacity={0.15}
+        />
+
+        {/* P50 median line */}
+        <LinePath2
+          data={validSlots}
+          x={(d) => xScale(d.minuteOfDay)}
+          y={(d) => yScale(Math.min(Math.max(d.p50, Y_MIN2), Y_MAX))}
+          stroke="var(--accent)"
+          strokeWidth={2.5}
+          curve={curveMonotoneX2}
+          strokeLinecap="round"
+        />
+
+        {/* P10 and P90 dashed lines */}
+        <LinePath2
+          data={validSlots}
+          x={(d) => xScale(d.minuteOfDay)}
+          y={(d) => yScale(Math.min(Math.max(d.p10, Y_MIN2), Y_MAX))}
+          stroke="var(--accent)"
+          strokeWidth={1}
+          strokeDasharray="3,3"
+          curve={curveMonotoneX2}
+          opacity={0.4}
+        />
+        <LinePath2
+          data={validSlots}
+          x={(d) => xScale(d.minuteOfDay)}
+          y={(d) => yScale(Math.min(Math.max(d.p90, Y_MIN2), Y_MAX))}
+          stroke="var(--accent)"
+          strokeWidth={1}
+          strokeDasharray="3,3"
+          curve={curveMonotoneX2}
+          opacity={0.4}
+        />
+
+        {/* Threshold lines */}
+        <line
+          x1={0}
+          x2={innerWidth}
+          y1={yScale(GLUCOSE_RANGES.URGENT_LOW)}
+          y2={yScale(GLUCOSE_RANGES.URGENT_LOW)}
+          stroke="var(--glucose-urgent-low)"
+          strokeWidth={1}
+          strokeDasharray="4,4"
+          opacity={0.3}
+        />
+        <line
+          x1={0}
+          x2={innerWidth}
+          y1={yScale(GLUCOSE_RANGES.HIGH)}
+          y2={yScale(GLUCOSE_RANGES.HIGH)}
+          stroke="var(--glucose-high)"
+          strokeWidth={1}
+          strokeDasharray="4,4"
+          opacity={0.2}
+        />
+
+        {/* Y axis */}
+        <AxisLeft2
+          scale={yScale}
+          numTicks={6}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 11,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "end",
+            dx: -4,
+            dy: 3,
+          })}
+        />
+
+        {/* X axis — time of day */}
+        <AxisBottom2
+          scale={xScale}
+          top={innerHeight}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickValues={TIME_LABELS.map((t) => t.min)}
+          tickFormat={(v) => TIME_LABELS.find((t) => t.min === v)?.label || ""}
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 11,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "middle",
+            dy: 4,
+          })}
+        />
+
+        {/* Legend */}
+        <g transform={`translate(${innerWidth - 120}, 8)`}>
+          <rect
+            width={115}
+            height={52}
+            rx={6}
+            fill="var(--bg-elevated)"
+            opacity={0.9}
+          />
+          <line
+            x1={8}
+            x2={28}
+            y1={14}
+            stroke="var(--accent)"
+            strokeWidth={2.5}
+          />
+          <text x={32} y={17} fill="var(--text-secondary)" fontSize={10}>
+            Median (p50)
+          </text>
+          <rect
+            x={8}
+            y={24}
+            width={20}
+            height={8}
+            fill="var(--accent)"
+            opacity={0.15}
+            rx={2}
+          />
+          <text x={32} y={31} fill="var(--text-secondary)" fontSize={10}>
+            p25–p75
+          </text>
+          <rect
+            x={8}
+            y={38}
+            width={20}
+            height={8}
+            fill="var(--accent)"
+            opacity={0.08}
+            rx={2}
+          />
+          <text x={32} y={45} fill="var(--text-secondary)" fontSize={10}>
+            p10–p90
+          </text>
+        </g>
+      </Group2>
+    </svg>
+  );
+}
+function AGPChart({ slots, height = 300 }) {
+  return (
+    <ParentSize2>
+      {({ width }) =>
+        width > 0 ? (
+          <Chart2 slots={slots} width={width} height={height} />
+        ) : null
+      }
+    </ParentSize2>
+  );
+}
+
+// src/components/dashboard/StatsGrid.tsx
+function StatCard({ label: label3, value, unit, detail }) {
+  return (
+    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4 hover:border-[var(--border-hover)] transition-colors">
+      <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-1">
+        {label3}
+      </div>
+      <div className="flex items-baseline gap-1">
+        <span className="text-2xl font-semibold tabular-nums">{value}</span>
+        {unit && (
+          <span className="text-sm text-[var(--text-secondary)]">{unit}</span>
+        )}
+      </div>
+      {detail && (
+        <div className="text-xs text-[var(--text-secondary)] mt-1">
+          {detail}
+        </div>
+      )}
+    </div>
+  );
+}
+function TIRBar({ stats }) {
+  const { timeInRange: tir } = stats;
+  const segments = [
+    { pct: tir.veryLow, color: "var(--glucose-urgent-low)", label: "<54" },
+    { pct: tir.low, color: "var(--glucose-low)", label: "54-70" },
+    { pct: tir.inRange, color: "var(--glucose-in-range)", label: "70-180" },
+    { pct: tir.high, color: "var(--glucose-high)", label: "180-250" },
+    { pct: tir.veryHigh, color: "var(--glucose-urgent-high)", label: ">250" },
+  ];
+  return (
+    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4 hover:border-[var(--border-hover)] transition-colors">
+      <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-3">
+        Time in Range
+      </div>
+
+      {/* Large percentage */}
+      <div className="flex items-baseline gap-1 mb-3">
+        <span className="text-3xl font-semibold tabular-nums text-[var(--glucose-in-range)]">
+          {tir.inRange}%
+        </span>
+        <span className="text-sm text-[var(--text-secondary)]">in range</span>
+      </div>
+
+      {/* Stacked bar */}
+      <div className="h-3 rounded-full overflow-hidden flex bg-[var(--bg-elevated)]">
+        {segments.map(
+          (seg) =>
+            seg.pct > 0 && (
+              <div
+                key={seg.label}
+                style={{
+                  width: `${seg.pct}%`,
+                  backgroundColor: seg.color,
+                }}
+                title={`${seg.label}: ${seg.pct}%`}
+              />
+            ),
+        )}
+      </div>
+
+      {/* Legend */}
+      <div className="flex justify-between mt-2 text-[10px] text-[var(--text-secondary)] font-[family-name:var(--font-geist-mono)]">
+        {segments.map((seg) => (
+          <span key={seg.label}>
+            {seg.label}: {seg.pct}%
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+function StatsGrid({ stats, hours }) {
+  if (!stats || stats.count === 0) {
+    return (
+      <div className="text-[var(--text-secondary)] text-sm p-4">
+        Calculating statistics...
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-4">
+      <TIRBar stats={stats} />
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <StatCard
+          label="Average"
+          value={stats.mean}
+          unit="mg/dL"
+          detail={`${hours}h average`}
+        />
+        <StatCard
+          label="GMI"
+          value={stats.gmi.toFixed(1)}
+          unit="%"
+          detail="Est. A1c"
+        />
+        <StatCard
+          label="CV"
+          value={stats.cv}
+          unit="%"
+          detail={stats.cv <= 36 ? "\u2713 Stable" : "Variable"}
+        />
+        <StatCard
+          label="Readings"
+          value={stats.count}
+          detail={`${hours}h period`}
+        />
+      </div>
+    </div>
+  );
+}
+
+// demo/glucose.ts
+function tirByHour(readings, minCount = 5) {
+  const n = new Array(24).fill(0),
+    inRange = new Array(24).fill(0);
+  for (const r of readings) {
+    const h = localHour(r.date);
+    n[h]++;
+    if (
+      r.sgv >= GLUCOSE_RANGES.TARGET_LOW &&
+      r.sgv <= GLUCOSE_RANGES.TARGET_HIGH
+    )
+      inRange[h]++;
+  }
+  return n.map((count2, hour) => ({
+    hour,
+    count: count2,
+    pct: count2 >= minCount ? Math.round((inRange[hour] / count2) * 100) : null,
+  }));
+}
+
+// src/components/trends/format.ts
+var TZ = "America/New_York";
+var timeFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ,
+  hour: "numeric",
+  minute: "2-digit",
+});
+var hourFmt2 = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ,
+  hour: "numeric",
+});
+var dayFmt = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ,
+  weekday: "short",
+  month: "short",
+  day: "numeric",
+});
+var fmtTime = (ms) => timeFmt.format(ms);
+var fmtHourTick = (ms) => hourFmt2.format(ms);
+var fmtDay = (key) => dayFmt.format(Date.parse(key + "T12:00:00Z"));
+function hourLabel(h) {
+  if (h === 0) return "12a";
+  if (h === 12) return "12p";
+  return h < 12 ? `${h}a` : `${h - 12}p`;
+}
+function linear(d0, d1, r0, r1) {
+  const k = (r1 - r0) / (d1 - d0 || 1);
+  const f = (v) => r0 + (v - d0) * k;
+  f.invert = (px) => d0 + (px - r0) / (k || 1);
+  return f;
+}
+
+// demo/HourlyChart.tsx
+import { useState as useState9 } from "react";
+import { ParentSize as ParentSize3 } from "@visx/responsive";
+var H2 = 170;
+var M = { top: 10, right: 10, bottom: 22, left: 38 };
+function Inner({
+  width,
+  data,
+  kind,
+  color: color2,
+  unit,
+  max: fixedMax,
+  percent: percent2,
+}) {
+  const [hover, setHover] = useState9(null);
+  const w = Math.max(100, width - M.left - M.right);
+  const h = H2 - M.top - M.bottom;
+  const max =
+    fixedMax ??
+    Math.max(0.1, ...data.map((d) => Math.max(d.v ?? 0, d.hi ?? 0))) * 1.12;
+  const x2 = linear(0, 24, 0, w);
+  const y = linear(0, max, h, 0);
+  const cx = (hour) => x2(hour + 0.5);
+  const present = data.filter((d) => d.v !== null);
+  const path = present
+    .map(
+      (d, i) =>
+        `${i && d.hour === present[i - 1].hour + 1 ? "L" : "M"}${cx(d.hour).toFixed(1)},${y(d.v).toFixed(1)}`,
+    )
+    .join("");
+  const band = data.filter((d) => d.lo != null && d.hi != null);
+  const bandPath = runs(band, (d) => d.hour, 1)
+    .map(
+      (band2) =>
+        band2
+          .map((d, i) => `${i ? "L" : "M"}${cx(d.hour)},${y(d.hi)}`)
+          .join("") +
+        [...band2]
+          .reverse()
+          .map((d) => `L${cx(d.hour)},${y(d.lo)}`)
+          .join("") +
+        "Z",
+    )
+    .join("");
+  const fmt2 = (v) =>
+    percent2
+      ? `${Math.round(v)}%`
+      : max < 3
+        ? v.toFixed(2)
+        : max < 30
+          ? v.toFixed(1)
+          : String(Math.round(v));
+  const ticks = [0, max / 2, max];
+  const hd = hover !== null ? data[hover] : null;
+  return (
+    <div className="relative" style={{ width, height: H2 }}>
+      <svg
+        className="cs-plot"
+        viewBox={`0 0 ${width} ${H2}`}
+        width={width}
+        height={H2}
+      >
+        <g transform={`translate(${M.left},${M.top})`}>
+          {ticks.map((t) => (
+            <g key={t}>
+              <line
+                x1={0}
+                x2={w}
+                y1={y(t)}
+                y2={y(t)}
+                stroke="var(--grid-line)"
+                strokeWidth={0.5}
+              />
+              <text
+                x={-6}
+                y={y(t) + 3}
+                textAnchor="end"
+                fontSize={9}
+                fill="var(--text-secondary)"
+              >
+                {fmt2(t)}
+              </text>
+            </g>
+          ))}
+          {data.map((d) =>
+            d.v === null ? (
+              <text
+                key={d.hour}
+                x={cx(d.hour)}
+                y={h - 5}
+                textAnchor="middle"
+                fill="currentColor"
+              >
+                ×
+              </text>
+            ) : kind === "bars" && d.v === 0 ? (
+              <circle
+                key={d.hour}
+                cx={cx(d.hour)}
+                cy={h}
+                r="2"
+                stroke={color2}
+                fill="none"
+              />
+            ) : null,
+          )}
+          {kind === "bars" &&
+            data.map((d) =>
+              d.v ? (
+                <rect
+                  key={d.hour}
+                  x={x2(d.hour) + 1.5}
+                  width={Math.max(1, x2(1) - 3)}
+                  y={y(d.v)}
+                  height={h - y(d.v)}
+                  rx={2}
+                  fill={color2}
+                  opacity={hover === d.hour ? 1 : 0.75}
+                />
+              ) : null,
+            )}
+          {kind === "line" && (
+            <>
+              {bandPath && <path d={bandPath} fill={color2} opacity={0.2} />}
+              <path d={path} fill="none" stroke={color2} strokeWidth={2} />
+              {present.map((d) => (
+                <circle
+                  key={d.hour}
+                  cx={cx(d.hour)}
+                  cy={y(d.v)}
+                  r={hover === d.hour ? 4 : 2.2}
+                  fill={color2}
+                />
+              ))}
+            </>
+          )}
+          {[0, 3, 6, 9, 12, 15, 18, 21].map((hr) => (
+            <text
+              key={hr}
+              x={x2(hr)}
+              y={h + 15}
+              textAnchor="start"
+              fontSize={9.5}
+              fill="var(--text-secondary)"
+            >
+              {hourLabel(hr)}
+            </text>
+          ))}
+          {hover !== null && (
+            <rect
+              x={x2(hover)}
+              y={0}
+              width={x2(1)}
+              height={h}
+              fill="var(--foreground)"
+              opacity={0.06}
+            />
+          )}
+          <rect
+            x={0}
+            y={0}
+            width={w}
+            height={h}
+            fill="transparent"
+            style={{ touchAction: "pan-y" }}
+            onPointerMove={(e) => {
+              const b = e.currentTarget.getBoundingClientRect();
+              setHover(
+                Math.min(
+                  23,
+                  Math.max(0, Math.floor(x2.invert(e.clientX - b.left))),
+                ),
+              );
+            }}
+            onPointerDown={(e) => {
+              const b = e.currentTarget.getBoundingClientRect();
+              setHover(
+                Math.min(
+                  23,
+                  Math.max(0, Math.floor(x2.invert(e.clientX - b.left))),
+                ),
+              );
+            }}
+            onPointerLeave={(e) => {
+              if (e.pointerType === "mouse") setHover(null);
+            }}
+          />
+        </g>
+      </svg>
+      {hd && hover !== null && (
+        <div
+          className="pointer-events-none absolute z-10 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-1 text-xs tabular-nums shadow-lg"
+          style={{
+            top: 2,
+            left: Math.min(Math.max(4, M.left + x2(hover) + 10), width - 150),
+          }}
+        >
+          <div className="font-medium">{hourLabel(hover)} hour</div>
+          <div className="text-[var(--text-secondary)]">
+            {hd.v === null ? "No data" : `${fmt2(hd.v)} ${unit}`}
+          </div>
+          {hd.detail && (
+            <div className="text-[var(--text-secondary)]">{hd.detail}</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+function HourlyChart(props) {
+  return (
+    <section className="rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)] p-3">
+      <div className="text-xs uppercase tracking-wider text-[var(--text-secondary)]">
+        {props.title}
+      </div>
+      {props.note && (
+        <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] opacity-70">
+          {props.note}
+        </div>
+      )}
+      <div className="mt-1" style={{ height: H2 }}>
+        <ParentSize3 debounceTime={50}>
+          {({ width }) =>
+            width > 0 ? <Inner width={width} {...props} /> : null
+          }
+        </ParentSize3>
+      </div>
+      <details className="text-xs">
+        <summary>
+          Hourly values · × missing
+          {props.kind === "bars" ? " \xB7 \u25CB zero" : ""}
+        </summary>
+        <table>
+          <thead>
+            <tr>
+              <th>Hour</th>
+              <th>{props.percent ? "%" : props.unit}</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {props.data.map((d) => (
+              <tr key={d.hour}>
+                <td>{hourLabel(d.hour)}</td>
+                <td>{d.v == null ? "Missing" : Number(d.v.toFixed(2))}</td>
+                <td>{d.detail}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </section>
+  );
+}
+
+// demo/patterns.tsx
+var PERIODS = [7, 14];
+function Patterns({ s }) {
+  const [days, setDays] = useState10(14);
+  const data = useMemo5(
+    () => buildTrendPatterns({ days, now: end, ...s.data }),
+    [days, s],
+  );
+  const readings = useMemo5(
+    () => s.data.entries.slice(0, days * 288),
+    [days, s],
+  );
+  const stats = useMemo5(
+    () => (readings && readings.length ? calculateStats(readings) : null),
+    [readings],
+  );
+  const agp = useMemo5(
+    () => (readings ? computeAGP(readings) : []),
+    [readings],
+  );
+  const tir = useMemo5(() => (readings ? tirByHour(readings) : []), [readings]);
+  const hasModes = !!data?.daily.some((d) => d.sleepMinutes !== void 0);
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div
+          className="flex items-center gap-1"
+          role="group"
+          aria-label="Period"
+        >
+          {PERIODS.map((p) => (
+            <button
+              key={p}
+              onClick={() => setDays(p)}
+              aria-pressed={p === days}
+              className={`rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${p === days ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--foreground)]"}`}
+            >
+              {p} days
+            </button>
+          ))}
+        </div>
+        <p className="text-xs text-[var(--text-secondary)]">
+          Glucose and insulin patterns for the same {days} days. After-meal,
+          overnight and high and low analysis is in{" "}
+          <a
+            href="#analysis"
+            className="text-[var(--accent)] underline-offset-2 hover:underline"
+          >
+            Analytics
+          </a>
+          .
+        </p>
+      </div>
+
+      {data && (
+        <>
+          <h2 className="text-sm font-semibold">Glucose</h2>
+          {!readings && (
+            <div className="flex h-24 items-center justify-center text-[var(--text-secondary)]">
+              Loading glucose...
+            </div>
+          )}
+          {readings && !readings.length && (
+            <div className="rounded-xl border border-[var(--border)] p-4 text-sm text-[var(--text-secondary)]">
+              No glucose readings for this period.
+            </div>
+          )}
+          {readings && readings.length > 0 && (
+            <>
+              <StatsGrid stats={stats} hours={days * 24} />
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <section className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)]">
+                  <div className="p-3 pb-0">
+                    <div className="text-xs uppercase tracking-wider text-[var(--text-secondary)]">
+                      Ambulatory glucose profile (AGP)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] opacity-70">
+                      Median with the 25th to 75th, and 10th to 90th percentile
+                      bands, {readings.length} readings
+                    </div>
+                  </div>
+                  <div className="px-2">
+                    <AGPChart slots={agp} height={260} />
+                  </div>
+                </section>
+                <HourlyChart
+                  title="Time in range by hour"
+                  note="Percent of readings from 70 to 180 mg/dL in each hour"
+                  kind="bars"
+                  color="var(--glucose-in-range)"
+                  unit="in range"
+                  max={100}
+                  percent
+                  data={tir.map((t) => ({
+                    hour: t.hour,
+                    v: t.pct,
+                    detail: `${t.count} readings`,
+                  }))}
+                />
+              </div>
+            </>
+          )}
+          <h2 className="pt-2 text-sm font-semibold">Insulin</h2>
+          <p className="text-xs">
+            Hourly insulin and carb charts include only days with at least 30
+            minutes of basal records in that hour. Event averages use those
+            days. Partial hours can undercount events.
+          </p>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <HourlyChart
+              title="Delivered basal by hour"
+              note="Median U/h with the interquartile band (25th to 75th percentile) across days"
+              kind="line"
+              color="var(--accent)"
+              unit="U/h"
+              data={data.hourly.map((h) => ({
+                hour: h.hour,
+                v: h.basalMedian,
+                lo: h.basalP25,
+                hi: h.basalP75,
+                detail:
+                  h.basalP25 !== null && h.basalP75 !== null
+                    ? `IQR ${h.basalP25.toFixed(2)} to ${h.basalP75.toFixed(2)}`
+                    : "",
+              }))}
+            />
+            <HourlyChart
+              title="Insulin on board by hour"
+              note="Median computed IOB during recorded basal intervals"
+              kind="line"
+              color="var(--insulin-blue)"
+              unit="U"
+              data={data.hourly.map(({ hour, covered: c }) => ({
+                hour,
+                v: c?.iob ?? null,
+                detail: c ? c.days + " covered days" : "No coverage",
+              }))}
+            />
+            <HourlyChart
+              title="Automatic corrections by hour"
+              note="Control-IQ automatic boluses per day"
+              kind="bars"
+              color="var(--insulin-blue)"
+              unit="per day"
+              data={data.hourly.map(({ hour, covered: c }) => ({
+                hour,
+                v: c?.auto ?? null,
+                detail: c
+                  ? c.days + " covered days \xB7 " + c.units + " U/day"
+                  : "No coverage",
+              }))}
+            />
+            <HourlyChart
+              title="Meal boluses by hour"
+              note="Boluses with carbs entered, per day"
+              kind="bars"
+              color="var(--glucose-in-range)"
+              unit="per day"
+              data={data.hourly.map(({ hour, covered: c }) => ({
+                hour,
+                v: c?.meals ?? null,
+                detail: c ? c.days + " covered days" : "No coverage",
+              }))}
+            />
+            <HourlyChart
+              title="Carbs by hour"
+              note="Grams per day, from pump boluses and logged meals"
+              kind="bars"
+              color="var(--carb-amber)"
+              unit="g per day"
+              data={data.hourly.map(({ hour, covered: c }) => ({
+                hour,
+                v: c?.carbs ?? null,
+                detail: c ? c.days + " covered days" : "No coverage",
+              }))}
+            />
+            <HourlyChart
+              title="Time suspended by hour"
+              note="Minutes per day the pump was suspended"
+              kind="bars"
+              color="var(--glucose-urgent-low)"
+              unit="min per day"
+              data={data.hourly.map(({ hour, covered: c }) => ({
+                hour,
+                v: c?.suspended ?? null,
+                detail: c ? c.days + " covered days" : "No coverage",
+              }))}
+            />
+          </div>
+
+          <section className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--bg-surface)]">
+            <div className="p-3 text-xs uppercase tracking-wider text-[var(--text-secondary)]">
+              Daily totals
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm tabular-nums">
+                <thead>
+                  <tr className="border-y border-[var(--border)] text-left text-[11px] uppercase tracking-wider text-[var(--text-secondary)]">
+                    {[
+                      "Day",
+                      "Total U",
+                      "Basal U",
+                      "Bolus U",
+                      "Auto U",
+                      "Carbs g",
+                      "Meal boluses",
+                      "Auto boluses",
+                      "Suspended min",
+                      ...(hasModes ? ["Sleep min", "Exercise min"] : []),
+                      "Site change",
+                    ].map((c, i) => (
+                      <th
+                        key={c}
+                        className={`px-3 py-2 font-medium ${i ? "text-right" : ""}`}
+                      >
+                        {c}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {[...data.daily].reverse().map((d) => (
+                    <tr
+                      key={d.date}
+                      className="border-b border-[var(--border)] last:border-0"
+                    >
+                      <td className="px-3 py-1.5">{fmtDay(d.date)}</td>
+                      <td className="px-3 py-1.5 text-right font-medium">
+                        {d.totalUnits.toFixed(1)}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
+                        {d.basalUnits.toFixed(1)}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
+                        {d.bolusUnits.toFixed(1)}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
+                        {d.automaticUnits.toFixed(1)}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">{d.carbsGrams}</td>
+                      <td className="px-3 py-1.5 text-right">
+                        {d.mealBoluses}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
+                        {d.automaticBoluses}
+                      </td>
+                      <td className="px-3 py-1.5 text-right">
+                        {d.suspendMinutes || ""}
+                      </td>
+                      {hasModes && (
+                        <td className="px-3 py-1.5 text-right">
+                          {d.sleepMinutes || ""}
+                        </td>
+                      )}
+                      {hasModes && (
+                        <td className="px-3 py-1.5 text-right">
+                          {d.exerciseMinutes || ""}
+                        </td>
+                      )}
+                      <td className="px-3 py-1.5 text-right">
+                        {d.siteChange ? "Yes" : ""}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+    </div>
+  );
+}
+
+// src/components/trends/DayChart.tsx
+import {
+  useMemo as useMemo6,
+  useRef as useRef5,
+  useState as useState11,
+} from "react";
+import { ParentSize as ParentSize4 } from "@visx/responsive";
+var M2 = { left: 44, right: 16 };
+var LABEL_ROWS2 = 2;
 var ROW_H = 11;
-var LABEL_ZONE = LABEL_ROWS * ROW_H + 2;
-var MARKER_ZONE = 28;
-var LANE_H = LABEL_ZONE + MARKER_ZONE;
+var LABEL_ZONE2 = LABEL_ROWS2 * ROW_H + 2;
+var MARKER_ZONE2 = 28;
+var LANE_H = LABEL_ZONE2 + MARKER_ZONE2;
 var EVENT_H = 18;
 var GLUCOSE_H = 240;
 var BASAL_H = 70;
@@ -5600,16 +7926,16 @@ function nearest2(rows, ms, at2, maxGapMs) {
   }
   return bestD <= maxGapMs ? best : null;
 }
-function Chart({ day: day2, width, showControlIq }) {
-  const [hover, setHover] = useState8(null);
-  const wrap = useRef4(null);
-  const inner = Math.max(100, width - M.left - M.right);
+function Chart3({ day: day2, width, showControlIq }) {
+  const [hover, setHover] = useState11(null);
+  const wrap = useRef5(null);
+  const inner = Math.max(100, width - M2.left - M2.right);
   const t0 = Date.parse(day2.start);
   const lastForecast = day2.forecast?.length
     ? Date.parse(day2.forecast[day2.forecast.length - 1].t)
     : 0;
   const t1 = Math.max(Date.parse(day2.end), lastForecast);
-  const x2 = useMemo3(() => linear(t0, t1, 0, inner), [t0, t1, inner]);
+  const x2 = useMemo6(() => linear(t0, t1, 0, inner), [t0, t1, inner]);
   const yTop = LANE_H + EVENT_H;
   const gMax = Math.max(
     250,
@@ -5620,10 +7946,10 @@ function Chart({ day: day2, width, showControlIq }) {
     ...(day2.forecast ?? []).map((f) => f.high),
   );
   const yG = linear(40, Math.ceil(gMax / 50) * 50, GLUCOSE_H, 0);
-  const basalTop = yTop + GLUCOSE_H + GAP;
+  const basalTop2 = yTop + GLUCOSE_H + GAP;
   const bMax = Math.max(1.5, ...day2.basal.map((b) => b.rate)) * 1.15;
   const yB = linear(0, bMax, BASAL_H, 0);
-  const iobTop = basalTop + BASAL_H + GAP;
+  const iobTop = basalTop2 + BASAL_H + GAP;
   const iMax =
     Math.max(
       1,
@@ -5631,11 +7957,11 @@ function Chart({ day: day2, width, showControlIq }) {
       ...day2.pumpIob.map((p) => p.units),
     ) * 1.15;
   const yI = linear(0, iMax, IOB_H, 0);
-  const gTimes = useMemo3(
+  const gTimes = useMemo6(
     () => day2.glucose.map((g) => ({ ms: Date.parse(g.t), v: g.mgdl })),
     [day2.glucose],
   );
-  const iobTimes = useMemo3(() => {
+  const iobTimes = useMemo6(() => {
     const spans2 = day2.basal.map((b) => [
       Date.parse(b.start),
       Date.parse(b.end),
@@ -5644,15 +7970,15 @@ function Chart({ day: day2, width, showControlIq }) {
       .map((p) => ({ ms: Date.parse(p.t), v: p.units }))
       .filter((p) => spans2.some(([a, b]) => p.ms >= a && p.ms < b));
   }, [day2]);
-  const pumpTimes = useMemo3(
+  const pumpTimes = useMemo6(
     () => day2.pumpIob.map((p) => ({ ms: Date.parse(p.t), v: p.units })),
     [day2.pumpIob],
   );
-  const fTimes = useMemo3(
+  const fTimes = useMemo6(
     () => (day2.forecast ?? []).map((f) => ({ ms: Date.parse(f.t), ...f })),
     [day2.forecast],
   );
-  const labels = useMemo3(() => {
+  const labels = useMemo6(() => {
     const merged = mergeMarkers(
       day2.boluses.map((b) => ({
         id: b.t + b.kind,
@@ -5675,9 +8001,9 @@ function Chart({ day: day2, width, showControlIq }) {
         carbs: m.carbs,
       }))
       .filter((it) => it.text);
-    return placeLabels(items, { minX: 0, maxX: inner, maxRows: LABEL_ROWS });
+    return placeLabels(items, { minX: 0, maxX: inner, maxRows: LABEL_ROWS2 });
   }, [day2.boluses, day2.loggedCarbs, x2, inner]);
-  const eventLabels = useMemo3(
+  const eventLabels = useMemo6(
     () =>
       placeLabels(
         day2.events
@@ -5762,7 +8088,7 @@ function Chart({ day: day2, width, showControlIq }) {
         "var(--insulin-blue)",
       ]);
     }
-    tip = { left: M.left + x2(hover), rows };
+    tip = { left: M2.left + x2(hover), rows };
   }
   return (
     <div ref={wrap} className="relative" style={{ width, height: TOTAL_H }}>
@@ -5774,10 +8100,10 @@ function Chart({ day: day2, width, showControlIq }) {
         role="img"
         aria-label="Day chart: glucose, basal, insulin on board and boluses"
       >
-        <g transform={`translate(${M.left},0)`}>
+        <g transform={`translate(${M2.left},0)`}>
           {/* Bolus and carb markers with non-overlapping labels */}
           {day2.boluses.map((b) => {
-            const h = Math.max(4, (b.units / maxUnits) * (MARKER_ZONE - 4));
+            const h = Math.max(4, (b.units / maxUnits) * (MARKER_ZONE2 - 4));
             return (
               <rect
                 key={b.t + b.kind}
@@ -5811,7 +8137,7 @@ function Chart({ day: day2, width, showControlIq }) {
             <text
               key={l.id}
               x={(l.left + l.right) / 2}
-              y={LABEL_ZONE - 2 - l.row * ROW_H}
+              y={LABEL_ZONE2 - 2 - l.row * ROW_H}
               textAnchor="middle"
               fontSize={9.5}
               fontFamily="var(--font-geist-mono)"
@@ -5992,7 +8318,7 @@ function Chart({ day: day2, width, showControlIq }) {
           </g>
 
           {/* Delivered basal step band */}
-          <g transform={`translate(0,${basalTop})`}>
+          <g transform={`translate(0,${basalTop2})`}>
             <line
               x1={0}
               x2={inner}
@@ -6181,13 +8507,13 @@ function Chart({ day: day2, width, showControlIq }) {
 function DayChart({ day: day2, showControlIq = false }) {
   return (
     <div style={{ height: TOTAL_H }}>
-      <ParentSize debounceTime={50}>
+      <ParentSize4 debounceTime={50}>
         {({ width }) =>
           width > 0 ? (
-            <Chart day={day2} width={width} showControlIq={showControlIq} />
+            <Chart3 day={day2} width={width} showControlIq={showControlIq} />
           ) : null
         }
-      </ParentSize>
+      </ParentSize4>
     </div>
   );
 }
@@ -6230,6 +8556,3249 @@ function DayReport({ day: day2 }) {
         records can leave gaps.
       </p>
     </section>
+  );
+}
+
+// demo/website.tsx
+var TIME_RANGES = [
+  { label: "3h", hours: 3 },
+  { label: "6h", hours: 6 },
+  { label: "12h", hours: 12 },
+  { label: "24h", hours: 24 },
+  { label: "7d", hours: 168 },
+];
+var pill = (active) =>
+  "rounded-full px-3 py-1.5 text-xs font-medium " +
+  (active
+    ? "bg-[var(--accent)] text-white"
+    : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]");
+function Dashboard({ s }) {
+  const [selectedRange, handleRangeChange] = useState12(1);
+  const [shown, toggle] = useState12(["ensemble"]);
+  const [horizon, setHorizon] = useState12(30);
+  const hours = TIME_RANGES[selectedRange].hours;
+  const readings = useMemo7(
+    () => s.data.entries.slice(0, hours * 12),
+    [hours, s],
+  );
+  const reading = readings[0];
+  const events = s.data.treatments.filter((t) => t.mills >= end - hours * 36e5);
+  const paths = historyPaths(s.rows.at(-1), horizon).paths;
+  const forecasts = paths.map(({ model, points }, i) => ({
+    key: model,
+    color: ["#b0bec5", "#ffb74d", "#809fff", "#36cced", "#c6aaff"][i],
+    dash: modelStyle(model).dash,
+    points: points.map(({ t, v }) => ({
+      timestamp: t,
+      sgv: v,
+      confidence: { low: v, high: v },
+    })),
+  }));
+  return (
+    <div className="max-w-6xl mx-auto px-4 py-6 space-y-4">
+      <div className="flex flex-col items-center gap-1 py-4">
+        <div
+          className={
+            "flex items-baseline gap-3 " + glucoseColorClass(reading.sgv)
+          }
+        >
+          <span className="text-7xl font-medium tabular-nums tracking-tight">
+            {reading.sgv}
+          </span>
+          <span className="text-4xl">{TREND_ARROWS[reading.direction]}</span>
+        </div>
+        <span className="text-sm">
+          {reading.sgv < 70
+            ? "Low"
+            : reading.sgv > 180
+              ? "Above range"
+              : "In range"}{" "}
+          · {TREND_LABELS[reading.direction]}
+        </span>
+        <span className="text-xs text-[var(--text-secondary)]">
+          mg/dL · Jun 14 at {fmtTime(reading.date)} ET · Simulated
+        </span>
+      </div>
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="p-3 pb-0 space-y-2">
+          {/* Time range row */}
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-1">
+              {TIME_RANGES.map((range, idx) => (
+                <button
+                  key={range.label}
+                  onClick={() => handleRangeChange(idx)}
+                  className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${idx === selectedRange ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:text-[var(--foreground)] hover:bg-[var(--bg-elevated)]"}`}
+                >
+                  {range.label}
+                </button>
+              ))}
+            </div>
+            <div className="hidden sm:flex items-center gap-3 text-[10px] text-[var(--text-secondary)]">
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 rounded-sm bg-[var(--insulin-blue)]" />
+                Bolus
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-[var(--carb-amber)]" />
+                Carbs
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="w-2 h-2 rounded-sm bg-[var(--insulin-blue)] opacity-30" />
+                Basal
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label>
+              Forecast{" "}
+              <select
+                className="rounded-lg p-2"
+                value={horizon}
+                onChange={(e) => setHorizon(Number(e.target.value))}
+              >
+                {[15, 30, 60, 120, 180].map((n) => (
+                  <option value={n} key={n}>
+                    +{n} min
+                  </option>
+                ))}
+              </select>
+            </label>
+            {forecasts.map(({ key, color: color2 }) => (
+              <button
+                key={key}
+                className="rounded-full px-2 py-1 border"
+                style={{
+                  color: shown.includes(key) ? color2 : "var(--text-secondary)",
+                  borderColor: shown.includes(key) ? color2 : "var(--border)",
+                }}
+                aria-pressed={shown.includes(key)}
+                onClick={() =>
+                  toggle(
+                    shown.includes(key)
+                      ? shown.filter((k) => k !== key)
+                      : [...shown, key],
+                  )
+                }
+              >
+                {modelStyle(key).label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="px-2">
+          <GlucoseChart2
+            readings={readings}
+            height={440}
+            boluses={events.filter((t) => t.insulin)}
+            carbs={events.filter((t) => t.carbs)}
+            basals={events.filter((t) => t.eventType === "Temp Basal")}
+            forecasts={forecasts.filter((f) => shown.includes(f.key))}
+          />
+        </div>
+        <p className="px-4 pb-3 text-xs text-[var(--text-secondary)]">
+          Eastern time · Illustrative forecasts ·{" "}
+          <a className="underline" href="#intelligence/models/history">
+            Compare historical performance
+          </a>
+        </p>
+      </div>
+      <StatsGrid stats={calculateStats(readings)} hours={hours} />
+      <div className="rounded-2xl bg-[var(--bg-surface)] p-4">
+        <a className="font-semibold" href="#meals">
+          Recent meals →
+        </a>
+        {events
+          .filter((t) => t.carbs)
+          .slice(0, 4)
+          .map((t) => (
+            <div className="text-sm mt-2" key={t.mills}>
+              {fmtTime(t.mills)} · {t.carbs} g
+            </div>
+          ))}
+        {!events.some((t) => t.carbs) && (
+          <p className="text-sm">No meals in this window.</p>
+        )}
+      </div>
+      <details className="rounded-2xl bg-[var(--bg-surface)] p-4">
+        <summary>Glucose readings · {readings.length}</summary>
+        <div className="max-h-64 overflow-auto">
+          {readings.map((r) => (
+            <div
+              key={r.date}
+              className="flex justify-between text-sm p-2 border-b border-[var(--border)]"
+            >
+              <span>
+                {fmtDay(localDate(r.date))} · {fmtTime(r.date)}
+              </span>
+              <span className={glucoseColorClass(r.sgv)}>
+                {r.sgv} mg/dL {TREND_ARROWS[r.direction]}
+              </span>
+            </div>
+          ))}
+        </div>
+      </details>
+    </div>
+  );
+}
+function Trends({ s, date: date2, choose }) {
+  const [patterns, setPatterns] = useState12(false);
+  const [late, setLate] = useState12(false);
+  const idx = dates.indexOf(date2);
+  const change = (n) => {
+    choose(dates[n]);
+    location.hash = "day?date=" + dates[n];
+  };
+  return (
+    <div className="max-w-6xl mx-auto space-y-5 px-4 py-6">
+      <div className="inline-flex rounded-full border border-[var(--border)] p-0.5">
+        {["Day", "Patterns"].map((t, i) => (
+          <button
+            key={t}
+            aria-pressed={patterns === !!i}
+            onClick={() => setPatterns(!!i)}
+            className={pill(patterns === !!i)}
+          >
+            {t}
+          </button>
+        ))}
+      </div>
+      {patterns ? (
+        <Patterns s={s} />
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-2 items-center text-sm">
+            <button
+              aria-label="Previous day"
+              className={pill(false)}
+              disabled={!idx}
+              onClick={() => change(idx - 1)}
+            >
+              ←
+            </button>
+            <input
+              type="date"
+              className="rounded-lg p-2 bg-[var(--bg-elevated)] [color-scheme:dark]"
+              aria-label="Review date"
+              value={date2}
+              min={dates[0]}
+              max={dates[13]}
+              onChange={(e) => {
+                if (dates.includes(e.target.value))
+                  change(dates.indexOf(e.target.value));
+              }}
+            />
+            <button
+              aria-label="Next day"
+              className={pill(false)}
+              disabled={idx === 13}
+              onClick={() => change(idx + 1)}
+            >
+              →
+            </button>
+            <button className={pill(!late)} onClick={() => setLate(false)}>
+              Midnight
+            </button>
+            <button className={pill(late)} onClick={() => setLate(true)}>
+              6 AM
+            </button>
+          </div>
+          <div className="dayview">
+            <DayReport
+              day={buildTrendDay({
+                date: date2,
+                dayStartHour: late ? 6 : 0,
+                now: end - step,
+                readings: s.data.entries,
+                treatments: s.data.treatments,
+                profile: s.data.profile,
+                forecast: null,
+                forecastUnavailableReason: "Demo",
+                pumpIob: [],
+              })}
+            />
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+var SEVERITY_STYLES = {
+  positive: {
+    bg: "bg-emerald-500/5",
+    border: "border-emerald-500/15",
+    icon: "\u2713",
+    text: "text-emerald-400",
+  },
+  low: {
+    bg: "bg-[var(--bg-elevated)]",
+    border: "border-[var(--border)]",
+    icon: "\u25CB",
+    text: "text-[var(--text-secondary)]",
+  },
+  moderate: {
+    bg: "bg-amber-500/5",
+    border: "border-amber-500/15",
+    icon: "\u25D0",
+    text: "text-amber-400",
+  },
+  high: {
+    bg: "bg-red-500/5",
+    border: "border-red-500/15",
+    icon: "\u25CF",
+    text: "text-red-400",
+  },
+};
+function PatternsView({ patterns }) {
+  const order = ["high", "moderate", "low", "positive"];
+  const sorted = [...patterns].sort(
+    (a, b) => order.indexOf(a.severity) - order.indexOf(b.severity),
+  );
+  return (
+    <div className="space-y-3">
+      {sorted.map((p) => {
+        const style = SEVERITY_STYLES[p.severity];
+        return (
+          <div
+            key={p.id}
+            className={`rounded-2xl ${style.bg} border ${style.border} p-4`}
+          >
+            <div className="flex items-start gap-3">
+              <span className={`text-lg ${style.text} mt-0.5`}>
+                {style.icon}
+              </span>
+              <div className="flex-1">
+                <div className="font-medium mb-1">{p.title}</div>
+                <div className="text-sm text-[var(--text-secondary)] leading-relaxed mb-2">
+                  {p.description}
+                </div>
+                <div className="text-sm text-[var(--foreground)] opacity-80">
+                  💬 {p.suggestion}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+function MiniStat({ label: label3, value, unit }) {
+  return (
+    <div className="text-center">
+      <div className="text-[10px] text-[var(--text-secondary)] uppercase tracking-wider">
+        {label3}
+      </div>
+      <div className="flex items-baseline justify-center gap-0.5">
+        <span className="text-lg font-semibold tabular-nums">{value}</span>
+        {unit && (
+          <span className="text-[10px] text-[var(--text-secondary)]">
+            {unit}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+function Insights({ s }) {
+  const [activeTab, setActiveTab] = useState12("report");
+  const [days, setDays] = useState12(7);
+  const [question, ask] = useState12(null);
+  const readings = s.data.entries.slice(0, days * 288);
+  const stats = calculateStats(readings);
+  const percent2 = (n) => Math.round((1e3 * n) / readings.length) / 10;
+  const low = readings.filter((r) => r.sgv < 70).length;
+  const high = readings.filter((r) => r.sgv > 180).length;
+  const tir = percent2(readings.length - low - high);
+  const meals = s.meals.filter(([t]) => t >= end - days * day);
+  const patterns = [
+    {
+      id: "range",
+      severity: "positive",
+      title: "Time in range",
+      description:
+        tir +
+        "% of " +
+        readings.length.toLocaleString() +
+        " readings were between 70 and 180 mg/dL.",
+      suggestion: "Explore the hourly distribution in Trends.",
+    },
+    {
+      id: "outside",
+      severity: "low",
+      title: "Outside the range",
+      description:
+        low +
+        " readings were below 70 mg/dL and " +
+        high +
+        " were above 180 mg/dL.",
+      suggestion:
+        "Consecutive readings can belong to one episode. Review Highs & Lows in Analysis.",
+    },
+    {
+      id: "meals",
+      severity: "low",
+      title: "Meal history",
+      description:
+        meals.length +
+        " meals were recorded with " +
+        meals.reduce((n, m) => n + m[2], 0) +
+        " g of carbohydrates across " +
+        days +
+        " days.",
+      suggestion: "Open a meal to inspect the glucose trace.",
+    },
+  ];
+  return (
+    <div className="max-w-4xl mx-auto px-4 py-6 space-y-6">
+      <div className="flex flex-wrap gap-2 items-center justify-between">
+        <div
+          className="flex flex-wrap gap-1"
+          role="group"
+          aria-label="Insights view"
+        >
+          {[
+            { key: "report", label: "Weekly Report" },
+            { key: "patterns", label: "Patterns" },
+            { key: "ask", label: "Ask ClearSugar" },
+          ].map((tab) => (
+            <button
+              key={tab.key}
+              onClick={() => setActiveTab(tab.key)}
+              aria-pressed={activeTab === tab.key}
+              className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${activeTab === tab.key ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:text-[var(--foreground)] hover:bg-[var(--bg-elevated)]"}`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <div>
+          {[7, 14].map((n) => (
+            <button
+              className={pill(days === n)}
+              key={n}
+              onClick={() => setDays(n)}
+            >
+              {n} days
+            </button>
+          ))}
+        </div>
+      </div>
+      <p className="text-xs text-[var(--text-secondary)]">
+        Simulated AI Insights · Calculated locally from fictional records · No
+        AI service connected
+      </p>
+      {activeTab === "report" ? (
+        <div className="space-y-4">
+          <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-5">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <div className="text-xs uppercase tracking-wider text-[var(--text-secondary)]">
+                  AI {days === 7 ? "Weekly" : "14-Day"} Report
+                </div>
+                <div className="text-xs mt-1">Jun {15 - days} – 14, 2025</div>
+              </div>
+              <div>
+                <span className="text-3xl font-semibold tabular-nums text-[var(--glucose-in-range)]">
+                  {tir}%
+                </span>{" "}
+                TIR
+              </div>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <MiniStat label="Mean" value={stats.mean} unit="mg/dL" />
+              <MiniStat label="GMI" value={stats.gmi} unit="%" />
+              <MiniStat label="Lows" value={percent2(low) + "%"} />
+              <MiniStat label="Highs" value={percent2(high) + "%"} />
+            </div>
+          </div>
+          <div className="rounded-2xl bg-[var(--bg-surface)] p-5 space-y-3">
+            <h2 className="text-lg font-semibold">Glucose overview</h2>
+            <p>
+              {patterns[0].description} Glucose ranged from {stats.min} to{" "}
+              {stats.max} mg/dL. {patterns[1].description}
+            </p>
+            <h2 className="text-lg font-semibold">Meal history</h2>
+            <p>{patterns[2].description}</p>
+            <a
+              className="underline text-sm"
+              href="#intelligence/patterns/timeline"
+            >
+              Explore meals and activity on the timeline →
+            </a>
+          </div>
+        </div>
+      ) : activeTab === "patterns" ? (
+        <PatternsView patterns={patterns} />
+      ) : (
+        <div className="rounded-2xl bg-[var(--bg-surface)] p-5 space-y-4">
+          <h2 className="font-semibold">Ask ClearSugar</h2>
+          {[
+            "How much time was in range?",
+            "How often were readings high or low?",
+            "How many meals were logged?",
+          ].map((q, n) => (
+            <button
+              key={q}
+              className="block rounded-xl bg-[var(--bg-elevated)] p-3 text-left text-sm"
+              onClick={() => ask(n)}
+            >
+              {q}
+            </button>
+          ))}
+          {question !== null && (
+            <p role="status">{patterns[question].description}</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+function Meals({ s }) {
+  const [first, from] = useState12(dates[7]);
+  const [last, through] = useState12(dates[13]);
+  const [unmatched, filter] = useState12(false);
+  const [selected, select] = useState12();
+  const dialog = useRef6(null);
+  useEffect6(() => {
+    if (selected != null) dialog.current?.showModal();
+  }, [selected]);
+  const rows = s.meals
+    .map(([t, , grams], i) => ({
+      t,
+      grams,
+      matched: i % 8 !== 0,
+      title:
+        localHour(t) < 10
+          ? ["Oatmeal and berries", "Eggs and toast"][i % 2]
+          : localHour(t) < 14
+            ? ["Turkey sandwich", "Chicken wrap"][i % 2]
+            : localHour(t) < 17
+              ? "Fruit and yogurt"
+              : ["Rice and vegetables", "Pasta and salad"][i % 2],
+    }))
+    .reverse();
+  const list = rows.filter(
+    (r) =>
+      localDate(r.t) >= first &&
+      localDate(r.t) <= last &&
+      (!unmatched || !r.matched),
+  );
+  const meal = rows.find((r) => r.t === selected);
+  return (
+    <div className="shell">
+      <div className="page">
+        <div className="heading">
+          <div>
+            <h1>Meals</h1>
+            <p>Meal history and pump entries · Synthetic demo</p>
+          </div>
+        </div>
+        <section className="filters">
+          <div className="dates">
+            <label>
+              From
+              <input
+                type="date"
+                min={dates[0]}
+                max={last}
+                value={first}
+                onChange={(e) => {
+                  if (dates.includes(e.target.value) && e.target.value <= last)
+                    from(e.target.value);
+                }}
+              />
+            </label>
+            <label>
+              Through
+              <input
+                type="date"
+                min={first}
+                max={dates[13]}
+                value={last}
+                onChange={(e) => {
+                  if (dates.includes(e.target.value) && e.target.value >= first)
+                    through(e.target.value);
+                }}
+              />
+            </label>
+          </div>
+          <label className="checkbox">
+            <input
+              type="checkbox"
+              checked={unmatched}
+              onChange={(e) => filter(e.target.checked)}
+            />
+            Unmatched only
+          </label>
+        </section>
+        <div className="results">
+          <span>{list.length} entries</span>
+          <span>Eastern time · Matching status simulated</span>
+        </div>
+        {!list.length && (
+          <p className="message">No meals match these filters.</p>
+        )}
+        {Array.from(new Set(list.map((r) => localDate(r.t))), (d) => (
+          <section className="day" key={d}>
+            <h2>{fmtDay(d)}</h2>
+            <ul className="list">
+              {list
+                .filter((r) => localDate(r.t) === d)
+                .map((r) => (
+                  <li key={r.t}>
+                    <button className="row" onClick={() => select(r.t)}>
+                      <span className="thumbnail" aria-hidden="true">
+                        <svg
+                          viewBox="0 0 48 48"
+                          width="42"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                        >
+                          <circle cx="24" cy="24" r="13" />
+                          <circle cx="24" cy="24" r="9" />
+                          <path d="M5 10v28M2 10v9h6v-9M43 38V10q-5 4-3 16h3" />
+                        </svg>
+                      </span>
+                      <span className="description">
+                        <span className="time">{fmtTime(r.t)}</span>
+                        <strong>{r.title}</strong>
+                      </span>
+                      <span className="rowCarbs">
+                        <strong>{r.grams} g</strong>
+                        <span>Logged carbs</span>
+                      </span>
+                      <span className="rowMatch">
+                        <span
+                          className="match"
+                          data-state={r.matched ? "auto" : "none"}
+                        >
+                          {r.matched ? "Auto-matched" : "Unmatched"}
+                        </span>
+                        {r.matched && (
+                          <span className="treatment">
+                            Pump entry · {fmtTime(r.t)}
+                          </span>
+                        )}
+                      </span>
+                      <span className="chevron">›</span>
+                    </button>
+                  </li>
+                ))}
+            </ul>
+          </section>
+        ))}
+        {meal && (
+          <dialog
+            className="dialog"
+            aria-label="Meal details"
+            ref={dialog}
+            onClose={() => select(void 0)}
+          >
+            <div className="detailHeader">
+              <div>
+                <p>
+                  {fmtDay(localDate(meal.t))} · {fmtTime(meal.t)}
+                </p>
+                <h2>{meal.title}</h2>
+              </div>
+              <button onClick={() => dialog.current?.close()}>Close</button>
+            </div>
+            <div className="detailBody">
+              <div className="panel">
+                <h3>{meal.grams} g logged carbs</h3>
+                <p>
+                  {meal.matched
+                    ? "Auto-matched to simulated pump entry"
+                    : "No match selected"}{" "}
+                  · Read only
+                </p>
+              </div>
+              <div className="panel">
+                <h3>Glucose around this meal</h3>
+                <p>mg/dL · 1 hour before to 3 hours after · Eastern time</p>
+                <MealGlucose s={s} t={meal.t} />
+                <a
+                  className="underline"
+                  href={"#intelligence/replay?at=" + meal.t}
+                >
+                  Replay at meal time →
+                </a>
+              </div>
+            </div>
+          </dialog>
+        )}
+      </div>
+    </div>
+  );
+}
+function MealGlucose({ s, t }) {
+  const MINUTE2 = 6e4,
+    title = useId3(),
+    row = { at: t };
+  const points = s.data.entries
+    .filter((r) => r.date >= t - 36e5 && r.date <= t + 108e5)
+    .reverse()
+    .map((r) => ({ at: r.date, glucose: r.sgv }));
+  const min = Math.min(
+    60,
+    Math.floor(Math.min(...points.map((point) => point.glucose)) / 20) * 20,
+  );
+  const max = Math.max(
+    200,
+    Math.ceil(Math.max(...points.map((point) => point.glucose)) / 20) * 20,
+  );
+  const x2 = (at2) => 36 + (((at2 - row.at) / MINUTE2 + 60) / 240) * 304;
+  const y = (glucose) => 112 - ((glucose - min) / (max - min)) * 94;
+  const path = points
+    .map((point, index) => {
+      const command =
+        index === 0 || point.at - points[index - 1].at > 15 * MINUTE2
+          ? "M"
+          : "L";
+      return `${command}${x2(point.at).toFixed(1)} ${y(point.glucose).toFixed(1)}`;
+    })
+    .join(" ");
+  return (
+    <figure className="chart">
+      <svg viewBox="0 0 360 142" role="img" aria-labelledby={title}>
+        <title id={title}>
+          CGM from one hour before the meal to three hours after it, in
+          milligrams per deciliter
+        </title>
+        {[min, Math.round((min + max) / 2), max].map((value) => (
+          <g key={value}>
+            <line
+              x1="36"
+              x2="340"
+              y1={y(value)}
+              y2={y(value)}
+              className="gridLine"
+            />
+            <text x="30" y={y(value) + 3} textAnchor="end">
+              {value}
+            </text>
+          </g>
+        ))}
+        <line
+          x1={x2(row.at)}
+          x2={x2(row.at)}
+          y1="10"
+          y2="112"
+          className="mealLine"
+        />
+        <path d={path} className="glucoseLine" />
+        {points.map((point) => (
+          <circle
+            key={point.at}
+            cx={x2(point.at)}
+            cy={y(point.glucose)}
+            r="1.5"
+            className="glucosePoint"
+          />
+        ))}
+        {[-60, 0, 60, 120, 180].map((value) => (
+          <text
+            key={value}
+            x={x2(row.at + value * MINUTE2)}
+            y="133"
+            textAnchor="middle"
+          >
+            {value === 0
+              ? "Meal"
+              : `${value > 0 ? "+" : "\u2212"}${Math.abs(value / 60)} h`}
+          </text>
+        ))}
+      </svg>
+      <figcaption>
+        Vertical scale {min}–{max} mg/dL for this meal. Gaps longer than 15
+        minutes are left open.
+      </figcaption>
+    </figure>
+  );
+}
+
+// demo/analysis.tsx
+import { useState as useState13, useMemo as useMemo8 } from "react";
+import { LinePath as LinePath3 } from "@visx/shape";
+import { scaleLinear as scaleLinear3 } from "@visx/scale";
+import { Group as Group3 } from "@visx/group";
+import { AxisLeft as AxisLeft3, AxisBottom as AxisBottom3 } from "@visx/axis";
+import { GridRows as GridRows3 } from "@visx/grid";
+import { curveMonotoneX as curveMonotoneX3 } from "@visx/curve";
+import { ParentSize as ParentSize5 } from "@visx/responsive";
+
+// src/lib/data-quality.ts
+function computeCoverage(readings, windowStartMs, windowEndMs) {
+  const windowMinutes = Math.max(0, (windowEndMs - windowStartMs) / 6e4);
+  const expectedReadings = Math.round(windowMinutes / 5);
+  const inWindow = readings
+    .filter((r) => r.date >= windowStartMs && r.date <= windowEndMs)
+    .sort((a, b) => a.date - b.date);
+  const actualReadings = inWindow.length;
+  let longestGapMs = 0;
+  for (let i = 1; i < inWindow.length; i++) {
+    const gap = inWindow[i].date - inWindow[i - 1].date;
+    if (gap > longestGapMs) longestGapMs = gap;
+  }
+  const dayKeys = /* @__PURE__ */ new Set();
+  for (const r of inWindow) dayKeys.add(localDateKey(r.date));
+  const pctActive =
+    expectedReadings > 0
+      ? Math.min(100, Math.round((actualReadings / expectedReadings) * 100))
+      : 0;
+  return {
+    pctActive,
+    expectedReadings,
+    actualReadings,
+    longestGapHours: Math.round((longestGapMs / 36e5) * 10) / 10,
+    daysWithData: dayKeys.size,
+  };
+}
+
+// src/lib/insulin-analysis.ts
+function extractSiteChanges(treatments) {
+  return treatments
+    .filter((t) => t.eventType === "Site Change")
+    .map((t) => ({
+      time: treatmentTime(t),
+      date: localDateKey(treatmentTime(t)),
+      notes: t.notes || "",
+    }))
+    .sort((a, b) => a.time - b.time);
+}
+function getCurrentSiteAge(treatments, now = Date.now()) {
+  const changes = extractSiteChanges(treatments);
+  if (changes.length === 0) return null;
+  const latest = changes[changes.length - 1];
+  return Math.round((now - latest.time) / 36e5);
+}
+function getSiteAgeAt(siteChanges, timestamp) {
+  let lastChange = null;
+  for (const sc of siteChanges) {
+    if (sc.time <= timestamp) lastChange = sc;
+    else break;
+  }
+  if (!lastChange) return null;
+  return Math.round((timestamp - lastChange.time) / 36e5);
+}
+function analyzeSitePeriods(
+  readings,
+  treatments,
+  boluses,
+  carbs,
+  now = Date.now(),
+) {
+  const siteChanges = extractSiteChanges(treatments);
+  if (siteChanges.length === 0) return [];
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const periods = [];
+  for (let i = 0; i < siteChanges.length; i++) {
+    const start2 = siteChanges[i].time;
+    const end2 = i < siteChanges.length - 1 ? siteChanges[i + 1].time : now;
+    const ageDays = Math.round(((end2 - start2) / 864e5) * 10) / 10;
+    const periodReadings = sorted.filter(
+      (r) => r.date >= start2 && r.date < end2,
+    );
+    if (periodReadings.length < 12) continue;
+    const values = periodReadings.map((r) => r.sgv);
+    const avg = Math.round(values.reduce((s, v) => s + v, 0) / values.length);
+    const inRange = values.filter((v) => v >= 70 && v <= 180).length;
+    const low = values.filter((v) => v < 70).length;
+    const high = values.filter((v) => v > 180).length;
+    const periodBoluses = boluses.filter((b) => {
+      const bt = treatmentTime(b);
+      return bt >= start2 && bt < end2 && (b.insulin || 0) > 0;
+    });
+    const periodCorrections = periodBoluses.filter((b) => {
+      const bt = treatmentTime(b);
+      return !carbs.some((c) => Math.abs(treatmentTime(c) - bt) < 30 * 6e4);
+    });
+    let totalISF = 0;
+    let isfCount = 0;
+    let effectiveCount = 0;
+    for (const corr of periodCorrections) {
+      const ct = treatmentTime(corr);
+      const pre = sorted.find((r) => Math.abs(r.date - ct) < 10 * 6e4);
+      const post = sorted.find(
+        (r) => Math.abs(r.date - (ct + 120 * 6e4)) < 10 * 6e4,
+      );
+      if (pre && post && pre.sgv > 100) {
+        const drop = pre.sgv - post.sgv;
+        const isf = drop / (corr.insulin || 1);
+        totalISF += isf;
+        isfCount++;
+        if (drop > 10) effectiveCount++;
+      }
+    }
+    const first24h = periodReadings.filter(
+      (r) => r.date < start2 + 24 * 60 * 6e4,
+    );
+    const last24h = periodReadings.filter(
+      (r) => r.date >= end2 - 24 * 60 * 6e4,
+    );
+    const first24hAvg =
+      first24h.length > 0
+        ? Math.round(first24h.reduce((s, r) => s + r.sgv, 0) / first24h.length)
+        : avg;
+    const last24hAvg =
+      last24h.length > 0
+        ? Math.round(last24h.reduce((s, r) => s + r.sgv, 0) / last24h.length)
+        : avg;
+    periods.push({
+      siteChangeTime: start2,
+      siteChangeDate: siteChanges[i].date,
+      notes: siteChanges[i].notes,
+      endTime: end2,
+      ageDays,
+      avgGlucose: avg,
+      tir: Math.round((inRange / values.length) * 100),
+      lowPercent: Math.round((low / values.length) * 100),
+      highPercent: Math.round((high / values.length) * 100),
+      readingCount: values.length,
+      avgISF: isfCount > 0 ? Math.round(totalISF / isfCount) : 0,
+      correctionCount: isfCount,
+      effectiveRate:
+        isfCount > 0 ? Math.round((effectiveCount / isfCount) * 100) : 0,
+      first24hAvg,
+      last24hAvg,
+      degradation: last24hAvg - first24hAvg,
+    });
+  }
+  return periods;
+}
+function findClosestReading(readings, targetTime, toleranceMs = 10 * 6e4) {
+  let closest = null;
+  let minDiff = Infinity;
+  for (const r of readings) {
+    const diff = Math.abs(r.date - targetTime);
+    if (diff < minDiff && diff <= toleranceMs) {
+      minDiff = diff;
+      closest = r;
+    }
+  }
+  return closest;
+}
+function analyzeBolusResponses(readings, boluses, carbs) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const responses = [];
+  for (const bolus of boluses) {
+    const bTime = treatmentTime(bolus);
+    const insulin = bolus.insulin || 0;
+    if (insulin <= 0) continue;
+    const matchingCarb = carbs.find(
+      (c) => Math.abs(treatmentTime(c) - bTime) < 15 * 6e4,
+    );
+    const preBolus = findClosestReading(sorted, bTime);
+    if (!preBolus) continue;
+    const trajectory = [];
+    let peakGlucose = preBolus.sgv;
+    let peakTimeMin = 0;
+    let nadirGlucose = preBolus.sgv;
+    let nadirTimeMin = 0;
+    for (const r of sorted) {
+      const minAfter = (r.date - bTime) / 6e4;
+      if (minAfter < -5 || minAfter > 240) continue;
+      trajectory.push({ minutesAfter: Math.round(minAfter), sgv: r.sgv });
+      if (minAfter > 0) {
+        if (r.sgv > peakGlucose) {
+          peakGlucose = r.sgv;
+          peakTimeMin = Math.round(minAfter);
+        }
+        if (r.sgv < nadirGlucose) {
+          nadirGlucose = r.sgv;
+          nadirTimeMin = Math.round(minAfter);
+        }
+      }
+    }
+    responses.push({
+      bolusTime: bTime,
+      insulin,
+      carbsWithBolus: matchingCarb?.carbs ?? null,
+      preBolus: preBolus.sgv,
+      glucoseAt30: findClosestReading(sorted, bTime + 30 * 6e4)?.sgv ?? null,
+      glucoseAt60: findClosestReading(sorted, bTime + 60 * 6e4)?.sgv ?? null,
+      glucoseAt120: findClosestReading(sorted, bTime + 120 * 6e4)?.sgv ?? null,
+      glucoseAt180: findClosestReading(sorted, bTime + 180 * 6e4)?.sgv ?? null,
+      peakGlucose,
+      peakTimeMin,
+      nadirGlucose,
+      nadirTimeMin,
+      trajectory,
+    });
+  }
+  return responses;
+}
+function analyzeBasalAdequacy(readings, boluses, carbs, basals) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const nonFastingPeriods = [];
+  for (const t of [...boluses, ...carbs]) {
+    const time2 = treatmentTime(t);
+    nonFastingPeriods.push({ start: time2, end: time2 + 4 * 60 * 6e4 });
+  }
+  function isFasting(time2) {
+    return !nonFastingPeriods.some((p) => time2 >= p.start && time2 <= p.end);
+  }
+  const blocks = [
+    { startHour: 0, endHour: 3, label: "12a\u20133a" },
+    { startHour: 3, endHour: 6, label: "3a\u20136a" },
+    { startHour: 6, endHour: 9, label: "6a\u20139a" },
+    { startHour: 9, endHour: 12, label: "9a\u201312p" },
+    { startHour: 12, endHour: 15, label: "12p\u20133p" },
+    { startHour: 15, endHour: 18, label: "3p\u20136p" },
+    { startHour: 18, endHour: 21, label: "6p\u20139p" },
+    { startHour: 21, endHour: 24, label: "9p\u201312a" },
+  ];
+  return blocks.map(({ startHour, endHour, label: label3 }) => {
+    const blockReadings = sorted.filter((r) => {
+      const h = localHour(r.date);
+      return h >= startHour && h < endHour && isFasting(r.date);
+    });
+    if (blockReadings.length < 6) {
+      return {
+        startHour,
+        endHour,
+        label: label3,
+        avgGlucoseChange: 0,
+        fastingPeriods: 0,
+        totalMinutes: 0,
+        verdict: "insufficient_data",
+        currentBasalRate: findBasalRateForHour(basals, startHour),
+      };
+    }
+    let totalChange = 0;
+    let segments = 0;
+    for (let i = 1; i < blockReadings.length; i++) {
+      const dt = (blockReadings[i].date - blockReadings[i - 1].date) / 36e5;
+      if (dt > 0 && dt < 0.5) {
+        const dg = blockReadings[i].sgv - blockReadings[i - 1].sgv;
+        totalChange += dg / dt;
+        segments++;
+      }
+    }
+    const avgChange = segments > 0 ? totalChange / segments : 0;
+    const totalMinutes = Math.round(
+      (blockReadings[blockReadings.length - 1].date - blockReadings[0].date) /
+        6e4,
+    );
+    let verdict;
+    if (Math.abs(avgChange) <= 10) verdict = "adequate";
+    else if (avgChange > 10) verdict = "too_low";
+    else verdict = "too_high";
+    return {
+      startHour,
+      endHour,
+      label: label3,
+      avgGlucoseChange: Math.round(avgChange),
+      fastingPeriods: segments,
+      totalMinutes,
+      verdict,
+      currentBasalRate: findBasalRateForHour(basals, startHour),
+    };
+  });
+}
+function extractFastingTrajectories(readings, boluses, carbs) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const nonFasting = [];
+  for (const t of [...boluses, ...carbs]) {
+    const time2 = treatmentTime(t);
+    nonFasting.push({ start: time2 - 30 * 6e4, end: time2 + 4 * 60 * 6e4 });
+  }
+  function isFasting(time2) {
+    return !nonFasting.some((p) => time2 >= p.start && time2 <= p.end);
+  }
+  const trajectories = [];
+  let currentStretch = [];
+  for (const r of sorted) {
+    if (isFasting(r.date)) {
+      if (
+        currentStretch.length === 0 ||
+        r.date - currentStretch[currentStretch.length - 1].date < 15 * 6e4
+      ) {
+        currentStretch.push(r);
+      } else {
+        if (currentStretch.length >= 12) finalizeStretch(currentStretch);
+        currentStretch = [r];
+      }
+    } else {
+      if (currentStretch.length >= 12) finalizeStretch(currentStretch);
+      currentStretch = [];
+    }
+  }
+  if (currentStretch.length >= 12) finalizeStretch(currentStretch);
+  function finalizeStretch(stretch) {
+    const startTime = stretch[0].date;
+    const endTime = stretch[stretch.length - 1].date;
+    const durationMin = (endTime - startTime) / 6e4;
+    if (durationMin < 60) return;
+    const baseline = stretch[0].sgv;
+    const startHour = localHour(startTime);
+    const dateStr = localDateKey(startTime);
+    let blockLabel;
+    if (startHour >= 0 && startHour < 3) blockLabel = "12a\u20133a";
+    else if (startHour < 6) blockLabel = "3a\u20136a";
+    else if (startHour < 9) blockLabel = "6a\u20139a";
+    else if (startHour < 12) blockLabel = "9a\u201312p";
+    else if (startHour < 15) blockLabel = "12p\u20133p";
+    else if (startHour < 18) blockLabel = "3p\u20136p";
+    else if (startHour < 21) blockLabel = "6p\u20139p";
+    else blockLabel = "9p\u201312a";
+    const points = stretch.map((r) => ({
+      minutesIn: Math.round((r.date - startTime) / 6e4),
+      delta: r.sgv - baseline,
+    }));
+    const capped = points.filter((p) => p.minutesIn <= 240);
+    const lastPt = capped[capped.length - 1];
+    const driftPerHour =
+      lastPt && lastPt.minutesIn > 0
+        ? Math.round((lastPt.delta / (lastPt.minutesIn / 60)) * 10) / 10
+        : 0;
+    trajectories.push({
+      blockLabel,
+      startHour,
+      date: dateStr,
+      baseline,
+      points: capped,
+      durationMin: Math.round(Math.min(durationMin, 240)),
+      driftPerHour,
+    });
+  }
+  return trajectories;
+}
+function findBasalRateForHour(basals, hour) {
+  const targetMinute = hour * 60;
+  for (const b of basals) {
+    const d = new Date(treatmentTime(b));
+    const bMin = localHour(d) * 60 + d.getMinutes();
+    if (Math.abs(bMin - targetMinute) < 60) {
+      return b.rate || b.absolute || null;
+    }
+  }
+  return null;
+}
+function analyzeCarbRatios(readings, boluses, carbs) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const results = [];
+  for (const carb of carbs) {
+    const cTime = treatmentTime(carb);
+    const carbGrams = carb.carbs || 0;
+    if (carbGrams <= 0) continue;
+    const matchingBolus = boluses.find(
+      (b) => Math.abs(treatmentTime(b) - cTime) < 15 * 6e4,
+    );
+    if (!matchingBolus || !matchingBolus.insulin) continue;
+    const insulin = matchingBolus.insulin;
+    const preMeal = findClosestReading(sorted, cTime);
+    const at2h = findClosestReading(sorted, cTime + 120 * 6e4);
+    if (!preMeal) continue;
+    const glucoseAt2h = at2h?.sgv ?? null;
+    let outcome;
+    if (glucoseAt2h === null) outcome = "in_range";
+    else if (glucoseAt2h < 70) outcome = "low";
+    else if (glucoseAt2h <= 180) outcome = "in_range";
+    else if (glucoseAt2h <= 250) outcome = "high";
+    else outcome = "very_high";
+    const hour = localHour(cTime);
+    let timeOfDay;
+    if (hour >= 6 && hour < 10) timeOfDay = "Breakfast";
+    else if (hour >= 10 && hour < 14) timeOfDay = "Lunch";
+    else if (hour >= 14 && hour < 17) timeOfDay = "Snack";
+    else if (hour >= 17 && hour < 22) timeOfDay = "Dinner";
+    else timeOfDay = "Late Night";
+    results.push({
+      mealTime: cTime,
+      carbs: carbGrams,
+      insulin,
+      effectiveRatio: Math.round((carbGrams / insulin) * 10) / 10,
+      preMeal: preMeal.sgv,
+      glucoseAt2h,
+      outcome,
+      timeOfDay,
+    });
+  }
+  return results;
+}
+function analyzeMealEvents(readings, boluses, carbs) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const anchors = [];
+  for (const c of carbs) {
+    if ((c.carbs || 0) > 0) {
+      anchors.push({
+        time: treatmentTime(c),
+        carbs: c.carbs || 0,
+        source: "carb_entry",
+      });
+    }
+  }
+  const mealHours = [
+    [6, 10],
+    // Breakfast
+    [11, 14],
+    // Lunch
+    [17, 21],
+    // Dinner
+  ];
+  for (const b of boluses) {
+    if ((b.insulin || 0) < 3) continue;
+    const bt = treatmentTime(b);
+    const hour = localHour(bt);
+    const isMealHour = mealHours.some(([s, e]) => hour >= s && hour < e);
+    if (!isMealHour) continue;
+    const hasCarbs = carbs.some((c) => {
+      const ct = treatmentTime(c);
+      return Math.abs(ct - bt) < 30 * 6e4 && (c.carbs || 0) > 0;
+    });
+    if (hasCarbs) continue;
+    const hasAnchor = anchors.some((a) => Math.abs(a.time - bt) < 30 * 6e4);
+    if (hasAnchor) continue;
+    anchors.push({
+      time: bt,
+      carbs: 0,
+      // unknown carbs
+      source: "bolus_inferred",
+    });
+  }
+  anchors.sort((a, b) => a.time - b.time);
+  const dedupedAnchors = [];
+  for (const anchor of anchors) {
+    const overlap = dedupedAnchors.find(
+      (existing) => Math.abs(existing.time - anchor.time) < 3 * 60 * 6e4,
+    );
+    if (overlap) {
+      if (
+        anchor.source === "carb_entry" &&
+        overlap.source === "bolus_inferred"
+      ) {
+        const idx = dedupedAnchors.indexOf(overlap);
+        dedupedAnchors[idx] = anchor;
+      } else if (anchor.carbs > overlap.carbs) {
+        const idx = dedupedAnchors.indexOf(overlap);
+        dedupedAnchors[idx] = anchor;
+      }
+    } else {
+      dedupedAnchors.push(anchor);
+    }
+  }
+  return dedupedAnchors.map((anchor) => {
+    const mealTime = anchor.time;
+    const mealCarbs = anchor.carbs;
+    const nearbyBoluses = boluses.filter((b) => {
+      const bt = treatmentTime(b);
+      return Math.abs(bt - mealTime) < 30 * 6e4 && (b.insulin || 0) > 0;
+    });
+    const totalInsulin = nearbyBoluses.reduce(
+      (s, b) => s + (b.insulin || 0),
+      0,
+    );
+    const trajectory = [];
+    let peakGlucose = 0;
+    let peakTimeMin = 0;
+    const preMeal = findClosestReading(sorted, mealTime);
+    for (const r of sorted) {
+      const minAfter = (r.date - mealTime) / 6e4;
+      if (minAfter < -5 || minAfter > 240) continue;
+      trajectory.push({ minutesAfter: Math.round(minAfter), sgv: r.sgv });
+      if (minAfter > 0 && r.sgv > peakGlucose) {
+        peakGlucose = r.sgv;
+        peakTimeMin = Math.round(minAfter);
+      }
+    }
+    const hour = localHour(mealTime);
+    let timeOfDay;
+    if (hour >= 6 && hour < 10) timeOfDay = "Breakfast";
+    else if (hour >= 10 && hour < 14) timeOfDay = "Lunch";
+    else if (hour >= 14 && hour < 17) timeOfDay = "Snack";
+    else if (hour >= 17 && hour < 22) timeOfDay = "Dinner";
+    else timeOfDay = "Late Night";
+    return {
+      startTime: mealTime,
+      endTime: mealTime,
+      totalInsulin: Math.round(totalInsulin * 100) / 100,
+      totalCarbs: mealCarbs,
+      bolusCount: nearbyBoluses.length,
+      preMeal: preMeal?.sgv || 0,
+      trajectory,
+      glucoseAt60: findClosestReading(sorted, mealTime + 60 * 6e4)?.sgv ?? null,
+      glucoseAt120:
+        findClosestReading(sorted, mealTime + 120 * 6e4)?.sgv ?? null,
+      glucoseAt180:
+        findClosestReading(sorted, mealTime + 180 * 6e4)?.sgv ?? null,
+      peakGlucose,
+      peakTimeMin,
+      timeOfDay,
+      source: anchor.source,
+    };
+  });
+}
+function analyzeISF(readings, boluses, carbs, allTreatments) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const siteChanges = allTreatments ? extractSiteChanges(allTreatments) : [];
+  const corrections = boluses.filter((b) => {
+    if (!b.insulin || b.insulin <= 0) return false;
+    const bt = treatmentTime(b);
+    return !carbs.some((c) => Math.abs(treatmentTime(c) - bt) < 30 * 6e4);
+  });
+  const dataPoints = [];
+  for (const corr of corrections) {
+    const ct = treatmentTime(corr);
+    const pre = findClosestReading(sorted, ct);
+    const post = findClosestReading(sorted, ct + 120 * 6e4);
+    if (!pre || !post || pre.sgv < 100) continue;
+    const drop = pre.sgv - post.sgv;
+    const isf = Math.round(drop / (corr.insulin || 1));
+    dataPoints.push({
+      time: ct,
+      hour: localHour(ct),
+      insulin: corr.insulin || 0,
+      preBolus: pre.sgv,
+      glucoseAt2h: post.sgv,
+      drop,
+      isf,
+      effective: drop > 10,
+      negative: drop < 0,
+      // glucose rose despite correction
+      siteAgeHours: getSiteAgeAt(siteChanges, ct),
+    });
+  }
+  const periods = [
+    { period: "overnight", label: "Overnight (12a-6a)", startH: 0, endH: 6 },
+    { period: "morning", label: "Morning (6a-12p)", startH: 6, endH: 12 },
+    { period: "afternoon", label: "Afternoon (12p-6p)", startH: 12, endH: 18 },
+    { period: "evening", label: "Evening (6p-12a)", startH: 18, endH: 24 },
+  ];
+  const byPeriod = periods.map(({ period, label: label3, startH, endH }) => {
+    const pts = dataPoints.filter((d) => d.hour >= startH && d.hour < endH);
+    if (pts.length === 0) {
+      return {
+        period,
+        label: label3,
+        avgISF: 0,
+        medianISF: 0,
+        dataPoints: pts,
+        effectiveRate: 0,
+      };
+    }
+    const isfs = pts.map((d) => d.isf).sort((a, b) => a - b);
+    const effective = pts.filter((d) => d.effective).length;
+    return {
+      period,
+      label: label3,
+      avgISF: Math.round(isfs.reduce((s, v) => s + v, 0) / isfs.length),
+      medianISF: isfs[Math.floor(isfs.length / 2)],
+      dataPoints: pts,
+      effectiveRate: Math.round((effective / pts.length) * 100),
+    };
+  });
+  return { dataPoints, byPeriod };
+}
+function analyzeOutOfRangeEpisodes(readings, boluses, carbs, basals) {
+  const sorted = [...readings].sort((a, b) => a.date - b.date);
+  const episodes = [];
+  let currentEpisode = null;
+  for (const r of sorted) {
+    const isHigh = r.sgv > 250;
+    const isLow = r.sgv < 70;
+    if (isHigh || isLow) {
+      const type = isHigh ? "high" : "low";
+      if (currentEpisode && currentEpisode.type === type) {
+        currentEpisode.readings.push(r);
+      } else {
+        if (currentEpisode) finalizeEpisode(currentEpisode);
+        currentEpisode = { type, readings: [r] };
+      }
+    } else {
+      if (currentEpisode) finalizeEpisode(currentEpisode);
+      currentEpisode = null;
+    }
+  }
+  if (currentEpisode) finalizeEpisode(currentEpisode);
+  function finalizeEpisode(ep) {
+    const dur =
+      (ep.readings[ep.readings.length - 1].date - ep.readings[0].date) / 6e4;
+    const minDur = ep.type === "high" ? 30 : 15;
+    if (dur < minDur || ep.readings.length < 3) return;
+    const startTime = ep.readings[0].date;
+    const endTime = ep.readings[ep.readings.length - 1].date;
+    const values = ep.readings.map((r) => r.sgv);
+    const dt = new Date(startTime);
+    const windowStart = startTime - 2 * 60 * 6e4;
+    const insulinBefore = boluses
+      .filter((b) => {
+        const t = treatmentTime(b);
+        return t >= windowStart && t <= startTime;
+      })
+      .reduce((s, b) => s + (b.insulin || 0), 0);
+    const carbsBefore = carbs
+      .filter((c) => {
+        const t = treatmentTime(c);
+        return t >= windowStart && t <= startTime;
+      })
+      .reduce((s, c) => s + (c.carbs || 0), 0);
+    const autoCorr = boluses.filter((b) => {
+      const t = treatmentTime(b);
+      return (
+        t >= startTime &&
+        t <= endTime &&
+        b.enteredBy?.includes("tconnectsync") &&
+        (b.insulin || 0) > 0
+      );
+    }).length;
+    const recentBasal = basals.find((b) => {
+      const t = treatmentTime(b);
+      return t <= startTime && t >= startTime - 60 * 6e4;
+    });
+    episodes.push({
+      startTime,
+      endTime,
+      durationMin: Math.round(dur),
+      type: ep.type,
+      peakValue: ep.type === "high" ? maxOf(values) : minOf(values),
+      avgValue: Math.round(values.reduce((s, v) => s + v, 0) / values.length),
+      hourOfDay: localHour(dt),
+      dayOfWeek: dt.toLocaleDateString("en-US", { weekday: "short" }),
+      insulinBefore2h: Math.round(insulinBefore * 100) / 100,
+      carbsBefore2h: carbsBefore,
+      basalRateDuring: recentBasal?.rate || recentBasal?.absolute || null,
+      controlIQCorrections: autoCorr,
+      readings: ep.readings.length,
+    });
+  }
+  const clusters = [];
+  const highEps = episodes.filter((e) => e.type === "high");
+  const blocks = [
+    { label: "Overnight Highs (12a-6a)", startH: 0, endH: 6 },
+    { label: "Morning Highs (6a-12p)", startH: 6, endH: 12 },
+    { label: "Afternoon Highs (12p-6p)", startH: 12, endH: 18 },
+    { label: "Evening Highs (6p-12a)", startH: 18, endH: 24 },
+  ];
+  for (const block of blocks) {
+    const eps = highEps.filter(
+      (e) => e.hourOfDay >= block.startH && e.hourOfDay < block.endH,
+    );
+    if (eps.length < 2) continue;
+    const avgCorr =
+      eps.reduce((s, e) => s + e.controlIQCorrections, 0) / eps.length;
+    const avgInsulin =
+      eps.reduce((s, e) => s + e.insulinBefore2h, 0) / eps.length;
+    const avgCarbs = eps.reduce((s, e) => s + e.carbsBefore2h, 0) / eps.length;
+    let possibleCause = "";
+    if (avgCorr > 3 && eps.some((e) => e.durationMin > 120)) {
+      possibleCause =
+        "Control-IQ delivering multiple corrections with poor effect \u2014 possible site absorption issue or insulin resistance";
+    } else if (avgCarbs > 30 && avgInsulin < 3) {
+      possibleCause = "High carb intake with relatively low insulin coverage";
+    } else if (block.startH === 0 && avgCorr > 2) {
+      possibleCause =
+        "Overnight resistance pattern \u2014 may correlate with growth hormone dose, high-fat dinner, or aging infusion site";
+    } else {
+      possibleCause =
+        "Recurring pattern in this time window \u2014 review with endo";
+    }
+    const dayCounts = /* @__PURE__ */ new Map();
+    eps.forEach((e) =>
+      dayCounts.set(e.dayOfWeek, (dayCounts.get(e.dayOfWeek) || 0) + 1),
+    );
+    const topDay = [...dayCounts.entries()].sort((a, b) => b[1] - a[1])[0];
+    const commonDay =
+      topDay && topDay[1] >= eps.length * 0.5 ? topDay[0] : null;
+    clusters.push({
+      label: block.label,
+      episodes: eps,
+      commonHour: Math.round(
+        eps.reduce((s, e) => s + e.hourOfDay, 0) / eps.length,
+      ),
+      commonDay,
+      avgDuration: Math.round(
+        eps.reduce((s, e) => s + e.durationMin, 0) / eps.length,
+      ),
+      avgPeak: Math.round(
+        eps.reduce((s, e) => s + e.peakValue, 0) / eps.length,
+      ),
+      possibleCause,
+    });
+  }
+  const lowEps = episodes.filter((e) => e.type === "low");
+  const lowBlocks = [
+    { label: "Overnight Lows (12a-6a)", startH: 0, endH: 6 },
+    { label: "Daytime Lows (6a-6p)", startH: 6, endH: 18 },
+    { label: "Evening Lows (6p-12a)", startH: 18, endH: 24 },
+  ];
+  for (const block of lowBlocks) {
+    const eps = lowEps.filter(
+      (e) => e.hourOfDay >= block.startH && e.hourOfDay < block.endH,
+    );
+    if (eps.length < 2) continue;
+    let possibleCause = "";
+    if (block.startH === 0) {
+      possibleCause =
+        "Overnight lows may indicate: basal rate too high, missed growth hormone dose (reduces insulin resistance), or overcorrection from evening bolus";
+    } else {
+      possibleCause =
+        "Recurring low pattern \u2014 review basal rate and bolus timing with endo";
+    }
+    clusters.push({
+      label: block.label,
+      episodes: eps,
+      commonHour: Math.round(
+        eps.reduce((s, e) => s + e.hourOfDay, 0) / eps.length,
+      ),
+      commonDay: null,
+      avgDuration: Math.round(
+        eps.reduce((s, e) => s + e.durationMin, 0) / eps.length,
+      ),
+      avgPeak: Math.round(
+        eps.reduce((s, e) => s + e.peakValue, 0) / eps.length,
+      ),
+      possibleCause,
+    });
+  }
+  return { episodes, clusters };
+}
+
+// demo/analysis.tsx
+var SUB_TABS = [
+  { key: "meals", label: "After Meals" },
+  { key: "isf", label: "Corrections" },
+  { key: "basal", label: "Basal Rates" },
+  { key: "carb", label: "Carb Coverage" },
+  { key: "sites", label: "Pump Sites" },
+  { key: "episodes", label: "Highs & Lows" },
+  { key: "overnight", label: "Overnight" },
+];
+var MIN_SAMPLE = 4;
+var DURATION_OPTIONS = [
+  { label: "7 days", days: 7 },
+  { label: "14 days", days: 14 },
+];
+function Analysis({ s }) {
+  const [subTab, setSubTab] = useState13("meals");
+  const [durationDays, setDurationDays] = useState13(14);
+  const [endDate, setEndDate] = useState13(dates[13]);
+  const filterWindow = useMemo8(() => {
+    const stop = end - (13 - dates.indexOf(endDate)) * 864e5;
+    return { start: stop - durationDays * 864e5, end: stop - 1 };
+  }, [endDate, durationDays]);
+  const { readings, allTreatments, boluses, carbs, basals } = useMemo8(() => {
+    const inside2 = (t) => t >= filterWindow.start && t <= filterWindow.end;
+    const allTreatments2 = s.data.treatments.filter((t) => inside2(t.mills));
+    return {
+      readings: s.data.entries.filter((r) => inside2(r.date)),
+      allTreatments: allTreatments2,
+      boluses: allTreatments2.filter((t) => t.insulin),
+      carbs: allTreatments2.filter((t) => t.carbs),
+      basals: allTreatments2.filter((t) => t.eventType === "Temp Basal"),
+    };
+  }, [s, filterWindow]);
+  const mealEvents = useMemo8(
+    () => analyzeMealEvents(readings, boluses, carbs),
+    [readings, boluses, carbs],
+  );
+  const bolusResponses = useMemo8(
+    () => analyzeBolusResponses(readings, boluses, carbs),
+    [readings, boluses, carbs],
+  );
+  const basalAnalysis = useMemo8(
+    () => analyzeBasalAdequacy(readings, boluses, carbs, basals),
+    [readings, boluses, carbs, basals],
+  );
+  const carbRatios = useMemo8(
+    () => analyzeCarbRatios(readings, boluses, carbs),
+    [readings, boluses, carbs],
+  );
+  const isfAnalysis = useMemo8(
+    () => analyzeISF(readings, boluses, carbs, allTreatments),
+    [readings, boluses, carbs, allTreatments],
+  );
+  const sitePeriods = useMemo8(
+    () =>
+      analyzeSitePeriods(
+        readings,
+        allTreatments,
+        boluses,
+        carbs,
+        filterWindow.end,
+      ),
+    [readings, allTreatments, boluses, carbs],
+  );
+  const currentSiteAge = useMemo8(
+    () => getCurrentSiteAge(allTreatments, filterWindow.end),
+    [allTreatments],
+  );
+  const fastingTrajectories = useMemo8(
+    () => extractFastingTrajectories(readings, boluses, carbs),
+    [readings, boluses, carbs],
+  );
+  const episodeAnalysis = useMemo8(
+    () => analyzeOutOfRangeEpisodes(readings, boluses, carbs, basals),
+    [readings, boluses, carbs, basals],
+  );
+  const coverage = useMemo8(
+    () => computeCoverage(readings, filterWindow.start, filterWindow.end),
+    [readings, filterWindow],
+  );
+  return (
+    <div className="min-h-screen bg-[var(--background)]">
+      <div className="max-w-6xl mx-auto px-4 py-6 space-y-4">
+        {/* Sub-tabs — full width, wrapping */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {SUB_TABS.map((tab) => (
+            <button
+              key={tab.key}
+              onClick={() => setSubTab(tab.key)}
+              className={`px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${subTab === tab.key ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:text-[var(--foreground)] hover:bg-[var(--bg-elevated)]"}`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Date range controls — separate row below tabs */}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1">
+            {DURATION_OPTIONS.map((opt) => (
+              <button
+                key={opt.days}
+                onClick={() => {
+                  setDurationDays(opt.days);
+                  if (opt.days === 14) setEndDate(dates[13]);
+                }}
+                className={`px-2.5 py-1.5 rounded text-xs font-medium transition-colors ${durationDays === opt.days ? "bg-[var(--bg-elevated)] text-[var(--foreground)]" : "text-[var(--text-secondary)] hover:text-[var(--foreground)]"}`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1.5 text-xs text-[var(--text-secondary)]">
+            <span>ending</span>
+            <input
+              type="date"
+              value={endDate}
+              min={dates[durationDays - 1]}
+              max={dates[13]}
+              onChange={(e) =>
+                dates.indexOf(e.target.value) >= durationDays - 1 &&
+                setEndDate(e.target.value)
+              }
+              className="bg-[var(--bg-elevated)] border border-[var(--border)] rounded px-2 py-1.5 text-xs text-[var(--foreground)] font-[family-name:var(--font-geist-mono)] [color-scheme:dark]"
+            />
+          </div>
+          <span className="text-xs text-[var(--text-secondary)]">
+            {readings.length} readings · {boluses.length} boluses ·{" "}
+            {carbs.length} carb entries
+          </span>
+          {readings.length > 0 && (
+            <span
+              className={`text-xs ${coverage.pctActive < 70 ? "text-amber-400" : "text-[var(--text-secondary)]"}`}
+              title={`${coverage.actualReadings} of ~${coverage.expectedReadings} expected readings \xB7 ${coverage.daysWithData} days with data`}
+            >
+              CGM active {coverage.pctActive}% · longest gap{" "}
+              {coverage.longestGapHours}h
+            </span>
+          )}
+        </div>
+
+        {subTab === "meals" && (
+          <MealResponsePanel events={mealEvents} durationDays={durationDays} />
+        )}
+        {subTab === "isf" && <ISFPanel analysis={isfAnalysis} />}
+        {subTab === "basal" && (
+          <BasalAdequacyPanel
+            analysis={basalAnalysis}
+            trajectories={fastingTrajectories}
+          />
+        )}
+        {subTab === "carb" && <CarbRatioPanel results={carbRatios} />}
+        {subTab === "episodes" && <EpisodesPanel analysis={episodeAnalysis} />}
+        {subTab === "overnight" && <OvernightPanel readings={readings} />}
+        {subTab === "sites" && (
+          <SitePanel periods={sitePeriods} currentAgeHours={currentSiteAge} />
+        )}
+      </div>
+    </div>
+  );
+}
+function BasalAdequacyPanel({ analysis, trajectories = [] }) {
+  const [selectedBlock, setSelectedBlock] = useState13(null);
+  const filteredTrajectories = selectedBlock
+    ? trajectories.filter((t) => t.blockLabel === selectedBlock)
+    : trajectories;
+  const avgByBlock = useMemo8(() => {
+    const map = /* @__PURE__ */ new Map();
+    const blocks = [...new Set(filteredTrajectories.map((t) => t.blockLabel))];
+    for (const block of blocks) {
+      const blockTrajs = filteredTrajectories.filter(
+        (t) => t.blockLabel === block,
+      );
+      const slots = /* @__PURE__ */ new Map();
+      for (const traj of blockTrajs) {
+        for (const pt of traj.points) {
+          const bucket = Math.round(pt.minutesIn / 10) * 10;
+          if (!slots.has(bucket)) slots.set(bucket, []);
+          slots.get(bucket).push(pt.delta);
+        }
+      }
+      const avg = [...slots.entries()]
+        .map(([min, deltas]) => ({
+          minutesIn: min,
+          avgDelta: Math.round(
+            deltas.reduce((s, d) => s + d, 0) / deltas.length,
+          ),
+        }))
+        .sort((a, b) => a.minutesIn - b.minutesIn);
+      map.set(block, avg);
+    }
+    return map;
+  }, [filteredTrajectories]);
+  const BLOCK_COLORS = {
+    "12a\u20133a": "#7c4dff",
+    "3a\u20136a": "#42a5f5",
+    "6a\u20139a": "#66bb6a",
+    "9a\u201312p": "#ffa726",
+    "12p\u20133p": "#ef5350",
+    "3p\u20136p": "#ab47bc",
+    "6p\u20139p": "#26c6da",
+    "9p\u201312a": "#ec407a",
+  };
+  return (
+    <div className="space-y-4">
+      {/* Summary cards — clickable to filter */}
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4">
+        <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-1">
+          Basal Adequacy by Time Block
+        </div>
+        <div className="text-[11px] text-[var(--text-secondary)] mb-4">
+          Click a time block to filter the chart. Each line = a fasting period,
+          normalized to Δ from start. Rising = basal too low. Falling = too
+          high. Flat = adequate.
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {analysis.map((block) => {
+            const isSelected = selectedBlock === block.label;
+            const trajCount = trajectories.filter(
+              (t) => t.blockLabel === block.label,
+            ).length;
+            return (
+              <div
+                key={block.label}
+                onClick={() =>
+                  setSelectedBlock(isSelected ? null : block.label)
+                }
+                className={`rounded-xl p-3 cursor-pointer transition-all ${isSelected ? "bg-[var(--accent)]/10 border-2 border-[var(--accent)]/30" : "bg-[var(--bg-elevated)] border-2 border-transparent hover:border-[var(--border-hover)]"}`}
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[11px] text-[var(--text-secondary)] font-medium">
+                    {block.label}
+                  </span>
+                  <span
+                    className="w-2.5 h-2.5 rounded-full"
+                    style={{
+                      backgroundColor: BLOCK_COLORS[block.label] || "#666",
+                    }}
+                  />
+                </div>
+
+                {block.verdict === "insufficient_data" ||
+                trajCount < MIN_SAMPLE ? (
+                  <div className="text-xs text-[var(--text-secondary)]">
+                    {trajCount === 0
+                      ? "No fasting data"
+                      : `insufficient data (n<${MIN_SAMPLE})`}
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-baseline gap-1">
+                      <span
+                        className={`text-xl font-semibold tabular-nums ${block.verdict === "adequate" ? "text-[var(--glucose-in-range)]" : "text-amber-400"}`}
+                      >
+                        {block.avgGlucoseChange > 0 ? "+" : ""}
+                        {block.avgGlucoseChange}
+                      </span>
+                      <span className="text-xs text-[var(--text-secondary)]">
+                        mg/dL/hr
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px]">
+                      {block.verdict === "adequate" && (
+                        <span className="text-[var(--glucose-in-range)]">
+                          ✓ Adequate
+                        </span>
+                      )}
+                      {block.verdict === "too_low" && (
+                        <span className="text-amber-400">↑ Too low</span>
+                      )}
+                      {block.verdict === "too_high" && (
+                        <span className="text-amber-400">↓ Too high</span>
+                      )}
+                    </div>
+                    <div className="mt-1 text-[10px] text-[var(--text-secondary)]">
+                      {trajCount} fasting periods
+                    </div>
+                  </>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Fasting trajectory chart */}
+      {filteredTrajectories.length > 0 && (
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+          <div className="p-3">
+            <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider">
+              Fasting Glucose Drift{" "}
+              {selectedBlock ? `\u2014 ${selectedBlock}` : "\u2014 All Blocks"}
+            </div>
+            <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+              {filteredTrajectories.length} fasting periods. Y-axis = change
+              from starting glucose (0 = flat = correct basal). Bold = average
+              per time block. Faint = individual periods.
+            </div>
+          </div>
+          <ParentSize5>
+            {({ width }) =>
+              width > 0 ? (
+                <FastingTrajectoryChart
+                  trajectories={filteredTrajectories}
+                  avgByBlock={avgByBlock}
+                  blockColors={BLOCK_COLORS}
+                  width={width}
+                  height={300}
+                />
+              ) : null
+            }
+          </ParentSize5>
+        </div>
+      )}
+
+      <div className="rounded-2xl bg-amber-500/5 border border-amber-500/10 p-4 text-xs text-[var(--text-secondary)]">
+        ⚕️ This analysis shows patterns in fasting glucose data. It is not
+        medical advice. Always discuss basal rate changes with your
+        endocrinologist.
+      </div>
+    </div>
+  );
+}
+var MEAL_COLORS_CR = {
+  Breakfast: "#ef5350",
+  Lunch: "#42a5f5",
+  Snack: "#66bb6a",
+  Dinner: "#ffa726",
+  "Late Night": "#ab47bc",
+};
+function CarbRatioPanel({ results }) {
+  const [selectedMeal, setSelectedMeal] = useState13(null);
+  const byMeal = /* @__PURE__ */ new Map();
+  for (const r of results) {
+    if (!byMeal.has(r.timeOfDay)) byMeal.set(r.timeOfDay, []);
+    byMeal.get(r.timeOfDay).push(r);
+  }
+  const filtered = selectedMeal
+    ? results.filter((r) => r.timeOfDay === selectedMeal)
+    : results;
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4">
+        <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-1">
+          Carb Ratio Effectiveness
+        </div>
+        <div className="text-[11px] text-[var(--text-secondary)] mb-4">
+          Click a meal type to filter. Green = in range at 2h. Amber = high. Red
+          = very high.
+        </div>
+
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {["Breakfast", "Lunch", "Snack", "Dinner"].map((meal) => {
+            const meals = byMeal.get(meal) || [];
+            const isSelected = selectedMeal === meal;
+            if (meals.length < MIN_SAMPLE) {
+              return (
+                <div
+                  key={meal}
+                  className="rounded-xl bg-[var(--bg-elevated)] p-3"
+                >
+                  <div className="text-[11px] text-[var(--text-secondary)] font-medium mb-2">
+                    {meal}
+                  </div>
+                  <div className="text-xs text-[var(--text-secondary)]">
+                    {meals.length === 0
+                      ? "No data"
+                      : `insufficient data (n<${MIN_SAMPLE})`}
+                  </div>
+                </div>
+              );
+            }
+            const inRange = meals.filter(
+              (m) => m.outcome === "in_range",
+            ).length;
+            const successRate = Math.round((inRange / meals.length) * 100);
+            const avgRatio =
+              Math.round(
+                (meals.reduce((s, m) => s + m.effectiveRatio, 0) /
+                  meals.length) *
+                  10,
+              ) / 10;
+            const avg2h = meals.filter((m) => m.glucoseAt2h !== null);
+            const avg2hGlucose =
+              avg2h.length > 0
+                ? Math.round(
+                    avg2h.reduce((s, m) => s + (m.glucoseAt2h || 0), 0) /
+                      avg2h.length,
+                  )
+                : null;
+            return (
+              <div
+                key={meal}
+                onClick={() => setSelectedMeal(isSelected ? null : meal)}
+                className={`rounded-xl p-3 cursor-pointer transition-all ${isSelected ? "bg-[var(--accent)]/10 border-2 border-[var(--accent)]/30" : "bg-[var(--bg-elevated)] border-2 border-transparent hover:border-[var(--border-hover)]"}`}
+              >
+                <div
+                  className="text-base font-semibold mb-2"
+                  style={{ color: MEAL_COLORS_CR[meal] || "var(--foreground)" }}
+                >
+                  {meal}
+                </div>
+                <div className="flex items-baseline gap-1">
+                  <span
+                    className={`text-xl font-semibold tabular-nums ${successRate >= 70 ? "text-[var(--glucose-in-range)]" : successRate >= 50 ? "text-amber-400" : "text-red-400"}`}
+                  >
+                    {successRate}%
+                  </span>
+                  <span className="text-xs text-[var(--text-secondary)]">
+                    in range
+                  </span>
+                </div>
+                <div className="mt-1 text-[10px] text-[var(--text-secondary)]">
+                  Avg ratio: 1:{avgRatio} · {meals.length} meals
+                </div>
+                {avg2hGlucose && (
+                  <div className="text-[10px] text-[var(--text-secondary)]">
+                    Avg 2h glucose: {avg2hGlucose} mg/dL
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Detail table — filtered */}
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="max-h-80 overflow-y-auto">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-[var(--bg-surface)]">
+              <tr className="text-[var(--text-secondary)] text-[11px] uppercase tracking-wider">
+                <th className="text-left px-3 py-2 font-medium">Time</th>
+                <th className="text-left px-3 py-2 font-medium">Meal</th>
+                <th className="text-right px-3 py-2 font-medium">Carbs</th>
+                <th className="text-right px-3 py-2 font-medium">Dose</th>
+                <th className="text-right px-3 py-2 font-medium">Ratio</th>
+                <th className="text-right px-3 py-2 font-medium">Pre</th>
+                <th className="text-right px-3 py-2 font-medium">2h Post</th>
+                <th className="text-right px-3 py-2 font-medium">Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.slice(0, 50).map((r, i) => (
+                <tr
+                  key={i}
+                  className="border-t border-[var(--border)] hover:bg-[var(--bg-elevated)]"
+                >
+                  <td className="px-3 py-1.5 text-xs font-[family-name:var(--font-geist-mono)] text-[var(--text-secondary)]">
+                    {new Date(r.mealTime).toLocaleDateString([], {
+                      timeZone: "America/New_York",
+                      month: "short",
+                      day: "numeric",
+                    })}{" "}
+                    {new Date(r.mealTime).toLocaleTimeString([], {
+                      timeZone: "America/New_York",
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </td>
+                  <td
+                    className="px-3 py-1.5 text-xs font-medium"
+                    style={{
+                      color: MEAL_COLORS_CR[r.timeOfDay] || "var(--foreground)",
+                    }}
+                  >
+                    {r.timeOfDay}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums text-[var(--carb-amber)]">
+                    {r.carbs}g
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums text-[var(--insulin-blue)]">
+                    {r.insulin}U
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    1:{r.effectiveRatio}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {r.preMeal}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {r.glucoseAt2h ?? "\u2014"}
+                  </td>
+                  <td className="px-3 py-1.5 text-right text-xs">
+                    <span
+                      className={`px-1.5 py-0.5 rounded ${r.outcome === "in_range" ? "bg-emerald-500/10 text-emerald-400" : r.outcome === "low" ? "bg-red-500/10 text-red-400" : r.outcome === "high" ? "bg-amber-500/10 text-amber-400" : "bg-red-500/10 text-red-400"}`}
+                    >
+                      {r.outcome === "in_range"
+                        ? "\u2713"
+                        : r.outcome === "low"
+                          ? "LOW"
+                          : r.outcome === "high"
+                            ? "HIGH"
+                            : "V.HIGH"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="rounded-2xl bg-amber-500/5 border border-amber-500/10 p-4 text-xs text-[var(--text-secondary)]">
+        ⚕️ This analysis compares actual vs expected glucose outcomes. It is not
+        medical advice. Discuss carb ratio changes with your endocrinologist.
+      </div>
+    </div>
+  );
+}
+var MEAL_COLORS = {
+  Breakfast: "#ef5350",
+  Lunch: "#42a5f5",
+  Snack: "#66bb6a",
+  Dinner: "#ffa726",
+};
+function MealResponsePanel({ events, durationDays = 14 }) {
+  const [viewMode, setViewMode] = useState13("normalized");
+  const [selectedMeal, setSelectedMeal] = useState13(null);
+  const meals = events.filter(
+    (e) => e.totalCarbs > 0 && e.trajectory.length > 3,
+  );
+  const byType = /* @__PURE__ */ new Map();
+  for (const m of meals) {
+    if (!byType.has(m.timeOfDay)) byType.set(m.timeOfDay, []);
+    byType.get(m.timeOfDay).push(m);
+  }
+  const avgTrajectories = /* @__PURE__ */ new Map();
+  for (const [type, typeMeals] of byType) {
+    const slots = /* @__PURE__ */ new Map();
+    for (const meal of typeMeals) {
+      const baseline = meal.preMeal || meal.trajectory[0]?.sgv || 0;
+      for (const pt of meal.trajectory) {
+        const bucket = Math.round(pt.minutesAfter / 10) * 10;
+        if (bucket < -10 || bucket > 240) continue;
+        if (!slots.has(bucket))
+          slots.set(bucket, { deltas: [], absolutes: [] });
+        slots.get(bucket).deltas.push(pt.sgv - baseline);
+        slots.get(bucket).absolutes.push(pt.sgv);
+      }
+    }
+    const avg = [...slots.entries()]
+      .map(([min, { deltas, absolutes }]) => ({
+        minutesAfter: min,
+        avgDelta: Math.round(deltas.reduce((s, v) => s + v, 0) / deltas.length),
+        avgAbsolute: Math.round(
+          absolutes.reduce((s, v) => s + v, 0) / absolutes.length,
+        ),
+      }))
+      .sort((a, b) => a.minutesAfter - b.minutesAfter);
+    avgTrajectories.set(type, avg);
+  }
+  const filtered = selectedMeal
+    ? meals.filter((m) => m.timeOfDay === selectedMeal)
+    : meals;
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="p-3 flex items-center justify-between">
+          <div>
+            <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider">
+              Meal Response ({durationDays} days)
+            </div>
+            <div className="text-[11px] text-[var(--text-secondary)] mt-0.5">
+              Entries less than three hours apart count once. Each curve needs
+              at least four readings. Bold lines = average per meal type. Faint
+              = individual meals.
+              {viewMode === "normalized"
+                ? " Y-axis shows change from pre-meal glucose."
+                : " Y-axis shows absolute glucose."}
+            </div>
+          </div>
+          <div className="flex gap-1">
+            <button
+              onClick={() => setViewMode("normalized")}
+              className={`px-2.5 py-1 rounded text-[11px] font-medium ${viewMode === "normalized" ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"}`}
+            >
+              Δ Change
+            </button>
+            <button
+              onClick={() => setViewMode("absolute")}
+              className={`px-2.5 py-1 rounded text-[11px] font-medium ${viewMode === "absolute" ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"}`}
+            >
+              Absolute
+            </button>
+          </div>
+        </div>
+
+        {/* Meal type filter pills */}
+        <div className="px-3 pb-2 flex items-center gap-1.5">
+          <button
+            onClick={() => setSelectedMeal(null)}
+            className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors ${!selectedMeal ? "bg-[var(--bg-elevated)] text-[var(--foreground)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"}`}
+          >
+            All ({meals.length})
+          </button>
+          {["Breakfast", "Lunch", "Snack", "Dinner"].map((type) => {
+            const count2 = byType.get(type)?.length || 0;
+            if (count2 === 0) return null;
+            return (
+              <button
+                key={type}
+                onClick={() =>
+                  setSelectedMeal(selectedMeal === type ? null : type)
+                }
+                className={`px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors flex items-center gap-1 ${selectedMeal === type ? "bg-[var(--bg-elevated)] text-[var(--foreground)]" : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"}`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: MEAL_COLORS[type] }}
+                />
+                {type} ({count2})
+              </button>
+            );
+          })}
+        </div>
+
+        <ParentSize5>
+          {({ width }) =>
+            width > 0 ? (
+              <MealResponseChart
+                meals={filtered}
+                avgTrajectories={
+                  selectedMeal
+                    ? /* @__PURE__ */ new Map([
+                        [selectedMeal, avgTrajectories.get(selectedMeal) || []],
+                      ])
+                    : avgTrajectories
+                }
+                viewMode={viewMode}
+                width={width}
+                height={320}
+              />
+            ) : null
+          }
+        </ParentSize5>
+      </div>
+
+      {/* Per-meal-type summary cards */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {["Breakfast", "Lunch", "Snack", "Dinner"].map((type) => {
+          const typeMeals = byType.get(type) || [];
+          if (typeMeals.length < MIN_SAMPLE)
+            return (
+              <div
+                key={type}
+                className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4"
+              >
+                <div className="flex items-center gap-1.5 mb-1">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full"
+                    style={{ backgroundColor: MEAL_COLORS[type] }}
+                  />
+                  <span className="text-xs text-[var(--text-secondary)] uppercase tracking-wider">
+                    {type}
+                  </span>
+                </div>
+                <div className="text-xs text-[var(--text-secondary)]">
+                  {typeMeals.length === 0
+                    ? "No data"
+                    : `insufficient data (n<${MIN_SAMPLE})`}
+                </div>
+              </div>
+            );
+          const avgPeak = Math.round(
+            typeMeals.reduce((s, m) => s + m.peakGlucose, 0) / typeMeals.length,
+          );
+          const avgPeakTime = Math.round(
+            typeMeals.reduce((s, m) => s + m.peakTimeMin, 0) / typeMeals.length,
+          );
+          const avgCarbs = Math.round(
+            typeMeals.reduce((s, m) => s + m.totalCarbs, 0) / typeMeals.length,
+          );
+          const avgInsulin = (
+            typeMeals.reduce((s, m) => s + m.totalInsulin, 0) / typeMeals.length
+          ).toFixed(1);
+          const at2h = typeMeals.filter((m) => m.glucoseAt120 !== null);
+          const avg2h =
+            at2h.length > 0
+              ? Math.round(
+                  at2h.reduce((s, m) => s + (m.glucoseAt120 || 0), 0) /
+                    at2h.length,
+                )
+              : null;
+          const inRange2h = at2h.filter(
+            (m) => (m.glucoseAt120 || 0) >= 70 && (m.glucoseAt120 || 0) <= 180,
+          ).length;
+          const successRate =
+            at2h.length > 0 ? Math.round((inRange2h / at2h.length) * 100) : 0;
+          return (
+            <div
+              key={type}
+              className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4 hover:border-[var(--border-hover)] transition-colors cursor-pointer"
+              onClick={() =>
+                setSelectedMeal(selectedMeal === type ? null : type)
+              }
+            >
+              <div className="flex items-center gap-1.5 mb-2">
+                <span
+                  className="w-2.5 h-2.5 rounded-full"
+                  style={{ backgroundColor: MEAL_COLORS[type] }}
+                />
+                <span className="text-xs text-[var(--text-secondary)] uppercase tracking-wider">
+                  {type}
+                </span>
+                <span className="text-[10px] text-[var(--text-secondary)] ml-auto">
+                  {typeMeals.length} meals
+                </span>
+              </div>
+              <div className="text-xl font-semibold tabular-nums">
+                {avgPeak}{" "}
+                <span className="text-xs text-[var(--text-secondary)] font-normal">
+                  peak
+                </span>
+              </div>
+              <div className="text-[10px] text-[var(--text-secondary)] mt-1 space-y-0.5">
+                <div>
+                  Peak at ~{avgPeakTime}m · {avgCarbs}g avg carbs · {avgInsulin}
+                  U avg
+                </div>
+                {avg2h && (
+                  <div>
+                    2h glucose: {avg2h} · {successRate}% in range at 2h
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Meal detail table */}
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="max-h-80 overflow-y-auto">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-[var(--bg-surface)]">
+              <tr className="text-[var(--text-secondary)] text-[11px] uppercase tracking-wider">
+                <th className="text-left px-3 py-2 font-medium">Time</th>
+                <th className="text-left px-3 py-2 font-medium">Meal</th>
+                <th className="text-right px-3 py-2 font-medium">Carbs</th>
+                <th className="text-right px-3 py-2 font-medium">Insulin</th>
+                <th className="text-right px-3 py-2 font-medium">Pre</th>
+                <th className="text-right px-3 py-2 font-medium">Peak</th>
+                <th className="text-right px-3 py-2 font-medium">Δ Rise</th>
+                <th className="text-right px-3 py-2 font-medium">2h</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered.slice(0, 50).map((e, i) => {
+                const rise = e.peakGlucose - e.preMeal;
+                return (
+                  <tr
+                    key={i}
+                    className="border-t border-[var(--border)] hover:bg-[var(--bg-elevated)]"
+                  >
+                    <td className="px-3 py-1.5 text-xs font-[family-name:var(--font-geist-mono)] text-[var(--text-secondary)]">
+                      {new Date(e.startTime).toLocaleDateString([], {
+                        timeZone: "America/New_York",
+                        month: "short",
+                        day: "numeric",
+                      })}{" "}
+                      {new Date(e.startTime).toLocaleTimeString([], {
+                        timeZone: "America/New_York",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      <span className="flex items-center gap-1 text-xs">
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: MEAL_COLORS[e.timeOfDay] }}
+                        />
+                        {e.timeOfDay}
+                      </span>
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums text-[var(--carb-amber)]">
+                      {e.totalCarbs}g
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums text-[var(--insulin-blue)]">
+                      {e.totalInsulin}U
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {e.preMeal}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {e.peakGlucose}{" "}
+                      <span className="text-[10px] text-[var(--text-secondary)]">
+                        @{e.peakTimeMin}m
+                      </span>
+                    </td>
+                    <td
+                      className={`px-3 py-1.5 text-right tabular-nums ${rise > 80 ? "text-red-400" : rise > 50 ? "text-amber-400" : "text-[var(--glucose-in-range)]"}`}
+                    >
+                      +{rise}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {e.glucoseAt120 ?? "\u2014"}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+function MealResponseChart({
+  meals,
+  avgTrajectories,
+  viewMode,
+  width,
+  height,
+}) {
+  const margin3 = { top: 16, right: 16, bottom: 40, left: 52 };
+  const innerW = width - margin3.left - margin3.right;
+  const innerH = height - margin3.top - margin3.bottom;
+  const xScale = scaleLinear3({ domain: [-10, 240], range: [0, innerW] });
+  const deltas = meals.flatMap((m) =>
+    m.trajectory.map((pt) => pt.sgv - (m.preMeal || m.trajectory[0].sgv)),
+  );
+  const yDomain =
+    viewMode === "normalized"
+      ? [Math.min(-80, ...deltas), Math.max(150, ...deltas)]
+      : [40, 350];
+  const yScale = scaleLinear3({
+    domain: yDomain,
+    range: [innerH, 0],
+    nice: true,
+  });
+  return (
+    <svg width={width} height={height}>
+      <Group3 left={margin3.left} top={margin3.top}>
+        {/* Target band or zero line */}
+        {viewMode === "normalized" ? (
+          <line
+            x1={0}
+            x2={innerW}
+            y1={yScale(0)}
+            y2={yScale(0)}
+            stroke="var(--text-secondary)"
+            strokeWidth={1}
+            strokeDasharray="4,4"
+            opacity={0.3}
+          />
+        ) : (
+          <rect
+            x={0}
+            y={yScale(180)}
+            width={innerW}
+            height={yScale(70) - yScale(180)}
+            fill="var(--range-band)"
+          />
+        )}
+
+        <GridRows3
+          scale={yScale}
+          width={innerW}
+          stroke="var(--grid-line)"
+          numTicks={6}
+        />
+
+        {/* Bolus time marker */}
+        <line
+          x1={xScale(0)}
+          x2={xScale(0)}
+          y1={0}
+          y2={innerH}
+          stroke="var(--text-secondary)"
+          strokeWidth={1}
+          strokeDasharray="3,3"
+          opacity={0.3}
+        />
+
+        {/* Individual meal curves (faint) */}
+        {meals.map((meal, i) => {
+          const baseline = meal.preMeal || meal.trajectory[0]?.sgv || 0;
+          return (
+            <LinePath3
+              key={i}
+              data={meal.trajectory.filter(
+                (pt) => pt.minutesAfter >= -10 && pt.minutesAfter <= 240,
+              )}
+              x={(d) => xScale(d.minutesAfter)}
+              y={(d) => {
+                const val =
+                  viewMode === "normalized" ? d.sgv - baseline : d.sgv;
+                return yScale(Math.min(Math.max(val, yDomain[0]), yDomain[1]));
+              }}
+              stroke={MEAL_COLORS[meal.timeOfDay] || "var(--text-secondary)"}
+              strokeWidth={1}
+              curve={curveMonotoneX3}
+              opacity={0.15}
+            />
+          );
+        })}
+
+        {/* Average curves (bold) */}
+        {[...avgTrajectories.entries()].map(([type, pts]) => (
+          <LinePath3
+            key={type}
+            data={pts}
+            x={(d) => xScale(d.minutesAfter)}
+            y={(d) => {
+              const val =
+                viewMode === "normalized" ? d.avgDelta : d.avgAbsolute;
+              return yScale(Math.min(Math.max(val, yDomain[0]), yDomain[1]));
+            }}
+            stroke={MEAL_COLORS[type] || "var(--accent)"}
+            strokeWidth={3}
+            curve={curveMonotoneX3}
+            opacity={0.9}
+            strokeLinecap="round"
+          />
+        ))}
+
+        <AxisLeft3
+          scale={yScale}
+          numTicks={6}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickFormat={(v) =>
+            viewMode === "normalized"
+              ? `${Number(v) > 0 ? "+" : ""}${v}`
+              : `${v}`
+          }
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 11,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "end",
+            dx: -4,
+            dy: 3,
+          })}
+        />
+        <AxisBottom3
+          scale={xScale}
+          top={innerH}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickValues={[0, 30, 60, 90, 120, 180, 240]}
+          tickFormat={(v) => `${v}m`}
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 11,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "middle",
+            dy: 4,
+          })}
+        />
+
+        {/* Y-axis label */}
+        <text
+          x={-innerH / 2}
+          y={-40}
+          transform="rotate(-90)"
+          textAnchor="middle"
+          fill="var(--text-secondary)"
+          fontSize={10}
+          fontFamily="var(--font-geist-mono)"
+        >
+          {viewMode === "normalized" ? "\u0394 mg/dL from pre-meal" : "mg/dL"}
+        </text>
+      </Group3>
+    </svg>
+  );
+}
+function ISFPanel({ analysis }) {
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4">
+        <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-1">
+          Insulin Sensitivity by Time of Day
+        </div>
+        <div className="text-[11px] text-[var(--text-secondary)] mb-4">
+          Observed ISF (mg/dL drop per unit) from correction boluses with no
+          carbs nearby. Higher = more sensitive. Negative = insulin was
+          ineffective (possible site issue).
+        </div>
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          {analysis.byPeriod.map((p) => (
+            <div
+              key={p.period}
+              className="rounded-xl bg-[var(--bg-elevated)] p-3"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)] mb-2">
+                {p.label}
+              </div>
+              {p.dataPoints.length < MIN_SAMPLE ? (
+                <div className="text-xs text-[var(--text-secondary)]">
+                  {p.dataPoints.length === 0
+                    ? "No data"
+                    : `insufficient data (n<${MIN_SAMPLE})`}
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-baseline gap-1">
+                    <span
+                      className={`text-2xl font-semibold tabular-nums ${p.avgISF > 0 ? "" : "text-red-400"}`}
+                    >
+                      {p.avgISF}
+                    </span>
+                    <span className="text-xs text-[var(--text-secondary)]">
+                      mg/dL/U
+                    </span>
+                  </div>
+                  <div className="mt-1 text-[10px] text-[var(--text-secondary)]">
+                    Median: {p.medianISF} · {p.dataPoints.length} corrections
+                  </div>
+                  <div className="mt-1">
+                    <div className="flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+                      <span>Effective</span>
+                      <span
+                        className={`tabular-nums ${p.effectiveRate >= 70 ? "text-[var(--glucose-in-range)]" : p.effectiveRate >= 40 ? "text-amber-400" : "text-red-400"}`}
+                      >
+                        {p.effectiveRate}%
+                      </span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-[var(--bg-surface)] mt-0.5 overflow-hidden">
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${p.effectiveRate}%`,
+                          backgroundColor:
+                            p.effectiveRate >= 70
+                              ? "var(--glucose-in-range)"
+                              : p.effectiveRate >= 40
+                                ? "var(--carb-amber)"
+                                : "var(--glucose-urgent-high)",
+                        }}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* ISF scatter plot by hour */}
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="p-3 text-xs text-[var(--text-secondary)] uppercase tracking-wider">
+          ISF by Hour
+        </div>
+        <ParentSize5>
+          {({ width }) =>
+            width > 0 ? (
+              <ISFScatterChart
+                dataPoints={analysis.dataPoints}
+                width={width}
+                height={250}
+              />
+            ) : null
+          }
+        </ParentSize5>
+      </div>
+
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="max-h-64 overflow-y-auto">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-[var(--bg-surface)]">
+              <tr className="text-[var(--text-secondary)] text-[11px] uppercase tracking-wider">
+                <th className="text-left px-3 py-2 font-medium">Time</th>
+                <th className="text-right px-3 py-2 font-medium">Dose</th>
+                <th className="text-right px-3 py-2 font-medium">Pre</th>
+                <th className="text-right px-3 py-2 font-medium">2h Post</th>
+                <th className="text-right px-3 py-2 font-medium">Drop</th>
+                <th className="text-right px-3 py-2 font-medium">ISF</th>
+                <th className="text-right px-3 py-2 font-medium">Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              {analysis.dataPoints.slice(0, 40).map((d, i) => (
+                <tr
+                  key={i}
+                  className="border-t border-[var(--border)] hover:bg-[var(--bg-elevated)]"
+                >
+                  <td className="px-3 py-1.5 text-xs font-[family-name:var(--font-geist-mono)] text-[var(--text-secondary)]">
+                    {new Date(d.time).toLocaleDateString([], {
+                      timeZone: "America/New_York",
+                      month: "short",
+                      day: "numeric",
+                    })}{" "}
+                    {new Date(d.time).toLocaleTimeString([], {
+                      timeZone: "America/New_York",
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums text-[var(--insulin-blue)]">
+                    {d.insulin}U
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {d.preBolus}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {d.glucoseAt2h}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {d.drop > 0 ? `-${d.drop}` : `+${Math.abs(d.drop)}`}
+                  </td>
+                  <td
+                    className={`px-3 py-1.5 text-right tabular-nums font-medium ${d.isf > 0 ? "" : "text-red-400"}`}
+                  >
+                    {d.isf}
+                  </td>
+                  <td className="px-3 py-1.5 text-right">
+                    <span
+                      className={`text-xs px-1.5 py-0.5 rounded ${d.effective ? "bg-emerald-500/10 text-emerald-400" : "bg-red-500/10 text-red-400"}`}
+                    >
+                      {d.effective ? "\u2713" : "\u2717"}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="rounded-2xl bg-amber-500/5 border border-amber-500/10 p-4 text-xs text-[var(--text-secondary)]">
+        ⚕️ Negative or very low ISF values may indicate site absorption
+        problems, insulin degradation, or unusual insulin resistance. Discuss
+        persistent patterns with your endocrinologist.
+      </div>
+    </div>
+  );
+}
+function ISFScatterChart({ dataPoints, width, height }) {
+  const margin3 = { top: 16, right: 16, bottom: 32, left: 44 };
+  const innerW = width - margin3.left - margin3.right;
+  const innerH = height - margin3.top - margin3.bottom;
+  const xScale = scaleLinear3({ domain: [0, 24], range: [0, innerW] });
+  const maxISF = Math.max(
+    150,
+    ...dataPoints.filter((d) => d.isf > 0).map((d) => d.isf),
+  );
+  const minISF = Math.min(-50, ...dataPoints.map((d) => d.isf));
+  const yScale = scaleLinear3({
+    domain: [minISF, maxISF],
+    range: [innerH, 0],
+    nice: true,
+  });
+  return (
+    <svg width={width} height={height}>
+      <Group3 left={margin3.left} top={margin3.top}>
+        <GridRows3
+          scale={yScale}
+          width={innerW}
+          stroke="var(--grid-line)"
+          numTicks={5}
+        />
+        <line
+          x1={0}
+          x2={innerW}
+          y1={yScale(0)}
+          y2={yScale(0)}
+          stroke="var(--text-secondary)"
+          strokeDasharray="3,3"
+          opacity={0.3}
+        />
+        {dataPoints.map((d, i) => (
+          <circle
+            key={i}
+            cx={xScale(d.hour + (d.time % 36e5) / 36e5)}
+            cy={yScale(d.isf)}
+            r={Math.max(3, d.insulin * 2)}
+            fill={
+              d.effective ? "var(--insulin-blue)" : "var(--glucose-urgent-high)"
+            }
+            opacity={0.6}
+          />
+        ))}
+        <AxisLeft3
+          scale={yScale}
+          numTicks={5}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 10,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "end",
+            dx: -4,
+            dy: 3,
+          })}
+        />
+        <AxisBottom3
+          scale={xScale}
+          top={innerH}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickValues={[0, 3, 6, 9, 12, 15, 18, 21]}
+          tickFormat={(v) => {
+            const n = Number(v);
+            return n === 0
+              ? "12a"
+              : n === 12
+                ? "12p"
+                : n < 12
+                  ? n + "a"
+                  : n - 12 + "p";
+          }}
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 10,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "middle",
+            dy: 4,
+          })}
+        />
+      </Group3>
+    </svg>
+  );
+}
+function EpisodesPanel({ analysis }) {
+  const { episodes, clusters } = analysis;
+  const [selectedCluster, setSelectedCluster] = useState13(null);
+  const [typeFilter, setTypeFilter] = useState13("all");
+  const highs = episodes.filter((e) => e.type === "high");
+  const lows = episodes.filter((e) => e.type === "low");
+  let filtered = episodes;
+  if (selectedCluster !== null && clusters[selectedCluster]) {
+    const clusterEps = clusters[selectedCluster].episodes;
+    filtered = clusterEps;
+  }
+  if (typeFilter !== "all") {
+    filtered = filtered.filter((e) => e.type === typeFilter);
+  }
+  return (
+    <div className="space-y-4">
+      {/* Type filter pills */}
+      <div className="flex items-center gap-1">
+        {[
+          { key: "all", label: `All (${episodes.length})` },
+          { key: "high", label: `Highs (${highs.length})` },
+          { key: "low", label: `Lows (${lows.length})` },
+        ].map((f) => (
+          <button
+            key={f.key}
+            onClick={() => {
+              setTypeFilter(f.key);
+              setSelectedCluster(null);
+            }}
+            className={`px-3 py-1.5 rounded-full text-xs font-medium transition-colors ${typeFilter === f.key && selectedCluster === null ? "bg-[var(--accent)] text-white" : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]"}`}
+          >
+            {f.label}
+          </button>
+        ))}
+      </div>
+
+      {clusters.length > 0 && (
+        <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4">
+          <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-3">
+            Pattern Clusters — click to filter
+          </div>
+          <div className="space-y-3">
+            {clusters.map((c, i) => {
+              const isSelected = selectedCluster === i;
+              return (
+                <div
+                  key={i}
+                  onClick={() => {
+                    setSelectedCluster(isSelected ? null : i);
+                    setTypeFilter("all");
+                  }}
+                  className={`rounded-xl p-3 cursor-pointer transition-all ${isSelected ? "ring-2 ring-[var(--accent)] " : ""}${c.label.includes("Low") ? "bg-red-500/5 border border-red-500/10" : "bg-amber-500/5 border border-amber-500/10"}`}
+                >
+                  <div className="font-medium text-sm mb-1">{c.label}</div>
+                  <div className="text-xs text-[var(--text-secondary)] mb-2">
+                    {c.episodes.length} episodes · avg {c.avgDuration} min · avg
+                    peak {c.avgPeak} mg/dL
+                    {c.commonDay && ` \xB7 mostly on ${c.commonDay}s`}
+                  </div>
+                  <div className="text-xs text-[var(--foreground)] opacity-80">
+                    💡 {c.possibleCause}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <StatCard2 label="Showing" value={filtered.length} detail="episodes" />
+        <StatCard2
+          label="High Episodes"
+          value={highs.length}
+          detail=">250 for 30+ min"
+        />
+        <StatCard2
+          label="Low Episodes"
+          value={lows.length}
+          detail="<70 for 15+ min"
+        />
+        <StatCard2
+          label="Avg Duration"
+          value={
+            filtered.length > 0
+              ? Math.round(
+                  filtered.reduce((s, e) => s + e.durationMin, 0) /
+                    filtered.length,
+                )
+              : "\u2014"
+          }
+          unit="min"
+        />
+      </div>
+
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden">
+        <div className="max-h-80 overflow-y-auto">
+          <table className="w-full text-sm">
+            <thead className="sticky top-0 bg-[var(--bg-surface)]">
+              <tr className="text-[var(--text-secondary)] text-[11px] uppercase tracking-wider">
+                <th className="text-left px-3 py-2 font-medium">Start</th>
+                <th className="text-left px-3 py-2 font-medium">Type</th>
+                <th className="text-right px-3 py-2 font-medium">Duration</th>
+                <th className="text-right px-3 py-2 font-medium">Peak</th>
+                <th className="text-right px-3 py-2 font-medium">
+                  Insulin 2h Before
+                </th>
+                <th className="text-right px-3 py-2 font-medium">
+                  Carbs 2h Before
+                </th>
+                <th className="text-right px-3 py-2 font-medium">Auto-Corr</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filtered
+                .sort((a, b) => b.startTime - a.startTime)
+                .slice(0, 30)
+                .map((e, i) => (
+                  <tr
+                    key={i}
+                    className="border-t border-[var(--border)] hover:bg-[var(--bg-elevated)]"
+                  >
+                    <td className="px-3 py-1.5 text-xs font-[family-name:var(--font-geist-mono)] text-[var(--text-secondary)]">
+                      {e.dayOfWeek}{" "}
+                      {new Date(e.startTime).toLocaleTimeString([], {
+                        timeZone: "America/New_York",
+                        hour: "numeric",
+                        minute: "2-digit",
+                      })}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      <span
+                        className={`text-xs px-1.5 py-0.5 rounded ${e.type === "high" ? "bg-amber-500/10 text-amber-400" : "bg-red-500/10 text-red-400"}`}
+                      >
+                        {e.type === "high" ? "HIGH" : "LOW"}
+                      </span>
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {e.durationMin}m
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums font-medium">
+                      {e.peakValue}
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums text-[var(--insulin-blue)]">
+                      {e.insulinBefore2h}U
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums text-[var(--carb-amber)]">
+                      {e.carbsBefore2h}g
+                    </td>
+                    <td className="px-3 py-1.5 text-right tabular-nums">
+                      {e.controlIQCorrections}
+                    </td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+function OvernightPanel({ readings }) {
+  const nights = dates.flatMap((date2, i) => {
+    const sunrise = end - (14 - i) * 864e5 + 6 * 36e5;
+    const values = readings
+      .filter((r) => r.date >= sunrise - 8 * 36e5 && r.date < sunrise)
+      .map((r) => r.sgv);
+    if (values.length !== 96) return [];
+    return [
+      {
+        date: date2,
+        mean: Math.round(values.reduce((a, b) => a + b, 0) / values.length),
+        min: Math.min(...values),
+        max: Math.max(...values),
+        low: values.filter((v) => v < 70).length,
+        high: values.filter((v) => v > 180).length,
+      },
+    ];
+  });
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <StatCard2
+          label="Complete nights"
+          value={nights.length}
+          detail="10 PM to 6 AM ET"
+        />
+        <StatCard2
+          label="Lowest"
+          value={Math.min(...nights.map((n) => n.min))}
+          unit="mg/dL"
+        />
+        <StatCard2
+          label="Highest"
+          value={Math.max(...nights.map((n) => n.max))}
+          unit="mg/dL"
+        />
+        <StatCard2
+          label="Readings"
+          value={96 * nights.length}
+          detail="96 per night"
+        />
+      </div>
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] overflow-hidden p-4">
+        <h2 className="text-xs uppercase tracking-wider text-[var(--text-secondary)]">
+          Overnight glucose · mg/dL
+        </h2>
+        <p className="text-sm my-3">
+          Each row ends on the date shown. Partial nights are excluded. Low and
+          high counts refer to readings.
+        </p>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm tabular-nums">
+            <thead>
+              <tr>
+                {["Morning", "Mean", "Min", "Max", "Below 70", "Above 180"].map(
+                  (h) => (
+                    <th key={h} className="p-3 text-right whitespace-nowrap">
+                      {h}
+                    </th>
+                  ),
+                )}
+              </tr>
+            </thead>
+            <tbody>
+              {nights.map((n) => (
+                <tr key={n.date} className="border-t border-[var(--border)]">
+                  {Object.values(n).map((v, j) => (
+                    <td key={j} className="p-3 text-right whitespace-nowrap">
+                      {v}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+function FastingTrajectoryChart({
+  trajectories,
+  avgByBlock,
+  blockColors,
+  width,
+  height,
+}) {
+  const margin3 = { top: 16, right: 16, bottom: 40, left: 52 };
+  const innerW = width - margin3.left - margin3.right;
+  const innerH = height - margin3.top - margin3.bottom;
+  const xScale = scaleLinear3({ domain: [0, 240], range: [0, innerW] });
+  const allDeltas = trajectories.flatMap((t) => t.points.map((p) => p.delta));
+  const minD = Math.min(-40, ...allDeltas);
+  const maxD = Math.max(40, ...allDeltas);
+  const yScale = scaleLinear3({
+    domain: [minD, maxD],
+    range: [innerH, 0],
+    nice: true,
+  });
+  return (
+    <svg width={width} height={height}>
+      <Group3 left={margin3.left} top={margin3.top}>
+        <GridRows3
+          scale={yScale}
+          width={innerW}
+          stroke="var(--grid-line)"
+          numTicks={5}
+        />
+
+        {/* Zero line (flat = correct basal) */}
+        <line
+          x1={0}
+          x2={innerW}
+          y1={yScale(0)}
+          y2={yScale(0)}
+          stroke="var(--glucose-in-range)"
+          strokeWidth={1.5}
+          strokeDasharray="6,3"
+          opacity={0.5}
+        />
+
+        {/* Individual fasting trajectories (faint) */}
+        {trajectories.map((traj, i) => (
+          <LinePath3
+            key={i}
+            data={traj.points}
+            x={(d) => xScale(d.minutesIn)}
+            y={(d) => yScale(Math.min(Math.max(d.delta, minD), maxD))}
+            stroke={blockColors[traj.blockLabel] || "var(--text-secondary)"}
+            strokeWidth={1}
+            curve={curveMonotoneX3}
+            opacity={0.15}
+          />
+        ))}
+
+        {/* Average trajectories per block (bold) */}
+        {[...avgByBlock.entries()].map(([block, pts]) => (
+          <LinePath3
+            key={block}
+            data={pts}
+            x={(d) => xScale(d.minutesIn)}
+            y={(d) => yScale(Math.min(Math.max(d.avgDelta, minD), maxD))}
+            stroke={blockColors[block] || "var(--accent)"}
+            strokeWidth={3}
+            curve={curveMonotoneX3}
+            opacity={0.9}
+            strokeLinecap="round"
+          />
+        ))}
+
+        {/* Y-axis label */}
+        <text
+          x={-innerH / 2}
+          y={-40}
+          transform="rotate(-90)"
+          textAnchor="middle"
+          fill="var(--text-secondary)"
+          fontSize={10}
+          fontFamily="var(--font-geist-mono)"
+        >
+          Δ mg/dL from fasting start
+        </text>
+
+        <AxisLeft3
+          scale={yScale}
+          numTicks={5}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickFormat={(v) => `${Number(v) > 0 ? "+" : ""}${v}`}
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 11,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "end",
+            dx: -4,
+            dy: 3,
+          })}
+        />
+        <AxisBottom3
+          scale={xScale}
+          top={innerH}
+          stroke="var(--border)"
+          tickStroke="var(--border)"
+          tickValues={[0, 30, 60, 90, 120, 180, 240]}
+          tickFormat={(v) => `${v}m`}
+          tickLabelProps={() => ({
+            fill: "var(--text-secondary)",
+            fontSize: 11,
+            fontFamily: "var(--font-geist-mono)",
+            textAnchor: "middle",
+            dy: 4,
+          })}
+        />
+      </Group3>
+    </svg>
+  );
+}
+function SitePanel({ periods, currentAgeHours }) {
+  return (
+    <div className="space-y-4">
+      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4">
+        <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-1">
+          Infusion Site Analysis
+        </div>
+        <div className="text-[11px] text-[var(--text-secondary)] mb-4">
+          Tracks glucose quality and insulin effectiveness per infusion site.
+          Detects degradation over time — rising glucose and decreasing ISF
+          effectiveness in older sites can indicate absorption issues.
+        </div>
+
+        {/* Current site age */}
+        {currentAgeHours !== null && (
+          <div className="flex items-center gap-3 mb-4 p-3 rounded-xl bg-[var(--bg-elevated)]">
+            <div className="text-xs text-[var(--text-secondary)]">
+              Current Site Age:
+            </div>
+            <div
+              className={`text-xl font-semibold tabular-nums ${currentAgeHours > 72 ? "text-red-400" : currentAgeHours > 48 ? "text-amber-400" : "text-[var(--glucose-in-range)]"}`}
+            >
+              {currentAgeHours < 24
+                ? `${currentAgeHours}h`
+                : `${(currentAgeHours / 24).toFixed(1)} days`}
+            </div>
+            {currentAgeHours > 72 && (
+              <span className="text-xs px-2 py-0.5 rounded bg-red-500/10 text-red-400">
+                Over 72 hours
+              </span>
+            )}
+          </div>
+        )}
+
+        {periods.length === 0 ? (
+          <div className="text-sm text-[var(--text-secondary)]">
+            No site change data found in this period.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {periods.map((p, i) => {
+              const degraded = p.degradation > 20;
+              const isfDegraded = p.effectiveRate < 50 && p.correctionCount > 2;
+              return (
+                <div
+                  key={i}
+                  className={`rounded-xl p-4 ${degraded || isfDegraded ? "bg-amber-500/5 border border-amber-500/10" : "bg-[var(--bg-elevated)]"}`}
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <div>
+                      <span className="font-medium text-sm">
+                        Site started {p.siteChangeDate}
+                      </span>
+                      <span className="text-xs text-[var(--text-secondary)] ml-2">
+                        {p.notes}
+                      </span>
+                    </div>
+                    <span
+                      className={`text-xs px-2 py-0.5 rounded ${p.ageDays > 3 ? "bg-red-500/10 text-red-400" : p.ageDays > 2 ? "bg-amber-500/10 text-amber-400" : "bg-emerald-500/10 text-emerald-400"}`}
+                    >
+                      {p.ageDays} days
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                    <div>
+                      <div className="text-[var(--text-secondary)]">
+                        Avg Glucose
+                      </div>
+                      <div className="font-semibold tabular-nums">
+                        {p.avgGlucose} mg/dL
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-secondary)]">TIR</div>
+                      <div
+                        className={`font-semibold tabular-nums ${p.tir >= 70 ? "text-[var(--glucose-in-range)]" : "text-amber-400"}`}
+                      >
+                        {p.tir}%
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-secondary)]">
+                        Avg ISF
+                      </div>
+                      <div
+                        className={`font-semibold tabular-nums ${p.avgISF > 0 ? "" : "text-red-400"}`}
+                      >
+                        {p.correctionCount > 0
+                          ? `${p.avgISF} mg/dL/U`
+                          : "\u2014"}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[var(--text-secondary)]">
+                        Corrections Effective
+                      </div>
+                      <div
+                        className={`font-semibold tabular-nums ${p.effectiveRate >= 70 ? "text-[var(--glucose-in-range)]" : p.effectiveRate >= 40 ? "text-amber-400" : "text-red-400"}`}
+                      >
+                        {p.correctionCount > 0
+                          ? `${p.effectiveRate}% (${p.correctionCount})`
+                          : "\u2014"}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Degradation indicator */}
+                  {p.ageDays > 1 && (
+                    <div className="mt-3 pt-2 border-t border-[var(--border)]">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="text-[var(--text-secondary)]">
+                          First 24h avg → Last 24h avg
+                        </span>
+                        <span
+                          className={`tabular-nums font-medium ${p.degradation > 20 ? "text-red-400" : p.degradation > 10 ? "text-amber-400" : "text-[var(--glucose-in-range)]"}`}
+                        >
+                          {p.first24hAvg} → {p.last24hAvg}
+                          {p.degradation > 0
+                            ? ` (+${p.degradation})`
+                            : ` (${p.degradation})`}
+                        </span>
+                      </div>
+                      {degraded && (
+                        <div className="text-xs text-amber-400 mt-1">
+                          ⚠ Glucose averaged {p.degradation} mg/dL higher by end
+                          of site — possible absorption degradation
+                        </div>
+                      )}
+                      {isfDegraded && (
+                        <div className="text-xs text-amber-400 mt-1">
+                          ⚠ Only {p.effectiveRate}% of corrections were
+                          effective — insulin may not be absorbing well
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+function StatCard2({ label: label3, value, unit, detail }) {
+  return (
+    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border)] p-4">
+      <div className="text-xs text-[var(--text-secondary)] uppercase tracking-wider mb-1">
+        {label3}
+      </div>
+      <div className="flex items-baseline gap-1">
+        <span className="text-2xl font-semibold tabular-nums">{value}</span>
+        {unit && (
+          <span className="text-sm text-[var(--text-secondary)]">{unit}</span>
+        )}
+      </div>
+      {detail && (
+        <div className="text-xs text-[var(--text-secondary)] mt-1">
+          {detail}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -6286,11 +11855,11 @@ function ReviewGallery() {
 }
 var generate = () => simulate(crypto.getRandomValues(new Uint32Array(1))[0]);
 function Demo() {
-  const [s, replace] = useState9(generate);
-  const [generation, setGeneration] = useState9(0);
-  const [date2, choose] = useState9(dates.at(-1));
-  const [hash, setHash] = useState9(location.hash);
-  useEffect4(() => {
+  const [s, replace] = useState14(generate);
+  const [generation, setGeneration] = useState14(0);
+  const [date2, choose] = useState14(dates.at(-1));
+  const [hash, setHash] = useState14(location.hash);
+  useEffect7(() => {
     const change = () => {
       setHash(location.hash);
       window.scrollTo(0, 0);
@@ -6313,10 +11882,9 @@ function Demo() {
   const query = new URLSearchParams(params);
   const selected = query.get("date") || "";
   const d = dates.includes(selected) ? selected : date2;
-  useEffect4(() => {
+  useEffect7(() => {
     if (dates.includes(selected)) choose(selected);
   }, [selected]);
-  const { entries, treatments, profile } = s.data;
   return (
     <Shell
       route={route}
@@ -6329,37 +11897,15 @@ function Demo() {
       {route === "bolus" ? (
         <ReviewGallery />
       ) : route === "day" || route === "trends" ? (
-        <div className="dayview">
-          <h1>Trends</h1>
-          <div className="td-tools">
-            <a className="ci-button" href="#intelligence/patterns/overview">
-              14-day patterns
-            </a>
-            <label>
-              Day{" "}
-              <select
-                value={d}
-                onChange={(e) => (location.hash = "day?date=" + e.target.value)}
-              >
-                {dates.map((day2) => (
-                  <option key={day2}>{day2}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          <DayReport
-            day={buildTrendDay({
-              date: d,
-              now: end - stepMs,
-              readings: entries,
-              treatments,
-              profile,
-              forecast: null,
-              forecastUnavailableReason: "Demo",
-              pumpIob: [],
-            })}
-          />
-        </div>
+        <Trends key={generation} s={s} date={d} choose={choose} />
+      ) : route === "dashboard" ? (
+        <Dashboard s={s} />
+      ) : route === "analysis" ? (
+        <Analysis s={s} />
+      ) : route === "meals" ? (
+        <Meals key={generation} s={s} />
+      ) : route === "insights" ? (
+        <Insights s={s} />
       ) : (
         <Intelligence
           key={hash + generation}
@@ -6373,5 +11919,4 @@ function Demo() {
     </Shell>
   );
 }
-var stepMs = 3e5;
 createRoot(document.getElementById("app")).render(<Demo />);
