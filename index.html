@@ -1,0 +1,71 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src 'self'; style-src 'unsafe-inline'; connect-src 'none'">
+<title>ClearSugar 2 · Synthetic demo</title><style>:root{
+  --background: #000000;
+  --bg-surface: #111111;
+  --bg-elevated: #1a1a1a;
+  --foreground: #e5e5e5;
+  --text-secondary: #a3a3a3;
+  --border: rgba(255, 255, 255, 0.06);
+  --border-hover: rgba(255, 255, 255, 0.12);
+
+  /* Glucose range colors (dark mode optimized) */
+  --glucose-in-range: #66bb6a;
+  --glucose-low: #ffb74d;
+  --glucose-high: #ffa726;
+  --glucose-urgent-low: #ef5350;
+  --glucose-urgent-high: #ef5350;
+
+  /* Functional colors */
+  --insulin-blue: #42a5f5;
+  --carb-amber: #ffa726;
+  --accent: #7c4dff;
+  --accent-hover: #651fff;
+
+  /* Chart */
+  --range-band: rgba(76, 175, 80, 0.08);
+  --grid-line: rgba(255, 255, 255, 0.04);
+}
+body{margin:0;background:#090e10;color:white}.relative{position:relative}.absolute{position:absolute;background:#19262a;padding:10px;pointer-events:none}.flex{display:flex;gap:12px;justify-content:space-between}
+a,#bolus b{color:#8ce6cf}#bolus{margin:48px 0;padding:30px 0;border-top:1px solid #334449}
+#bolus b{font-size:12px;letter-spacing:.08em}#bolus h2{font-size:clamp(23px,3vw,32px);margin:10px 0}
+.captures{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr));gap:20px}
+figure{margin:0}figure img{display:block;width:100%;height:auto;border-radius:16px}figcaption{margin:14px 0;color:#cedbe0}
+.dayview{margin:24px auto;max-width:1120px;width:94%;color-scheme:dark;font:15px/1.5 system-ui}
+.dayview h1{font-size:30px;margin:12px 0}.dayview p{color:#bbb}
+.dayview button,.dayview select,.dayview input{border:1px solid #526168;background:#19262a;color:white;border-radius:10px;padding:10px;margin:4px;cursor:pointer}
+.dayview .metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin:20px 0}
+.dayview .metrics div{background:#122024;border-radius:14px;color:#cad5dc;padding:14px;font-size:13px}
+.dayview strong{display:block;color:#8ce6cf;font-size:clamp(18px,2vw,26px)}
+*{box-sizing:border-box}body{background:radial-gradient(ellipse at 30% 0,#142826,transparent 540px),#091114;color:#edf6f5}
+.dayview{margin:0 auto;padding:20px 0 0;width:min(92%,1100px);font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.dayview a{text-decoration:none;color:#91e8ce}.dayview p,footer{color:#acbfc3}.dayview b,header small{font-size:12px;text-transform:uppercase;color:#89e7cd;letter-spacing:.09em}
+header,nav,.heading,.tools,.brand,.key,.meals{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.heading{justify-content:space-between}header{border-bottom:1px solid #334849;padding-bottom:16px}
+header .brand{font-weight:700;color:white;font-size:22px;letter-spacing:-.04em;gap:8px}.brand span{color:#8ce6cf}header small{border:1px solid #375b57;padding:5px 10px;border-radius:50px}
+nav a,.meals a{padding:9px 13px;border-radius:9px;font-size:14px;font-weight:550}nav a:not([aria-current=true]){color:#bdcccf}
+nav a[aria-current=true],.dayview button[aria-pressed=true],.meals a[aria-current=true]{background:#8ce6cf;color:#102823}
+.tabs{margin:18px 0 24px;gap:4px}nav a:hover,.dayview button:hover,.meals a:hover,.cards a:hover{outline:1px solid #89e7cd}
+.heading{margin-top:20px}.dayview h1{font-size:36px;letter-spacing:-.04em;line-height:1.1;margin:5px 0}
+.dayview button,.dayview select{margin:0;padding:10px 14px;font:inherit;font-size:14px}
+.dayview .metrics{grid-template-columns:repeat(4,1fr);margin:20px 0 14px}.dayview .metrics div{background:#162629;padding:16px 20px}.dayview strong{font-size:26px;color:#f0f8f6}
+.panel,.cards a{background:#101d21;border-radius:18px;border:1px solid #273b3f;padding:clamp(14px,2.5vw,28px)}
+.panel{margin-top:16px}.panel .heading{margin:0 0 14px}.panel h2{font-size:clamp(20px,3vw,24px);letter-spacing:-.03em;line-height:1.2;margin:8px 0}
+.panel p{font-size:14px;max-width:84ch}.key{color:#84edcf;font-size:13px}.key span+span{color:#ffce87}.key output,.score output{margin-left:auto;font-weight:600;color:white}
+.plot svg text{font:11px system-ui;fill:#b1c6cc}.plot{margin-top:18px}.plot svg{display:block;margin-top:6px}
+.meals{margin-top:12px}.meals a{background:#203338;color:#ecf7f5;font-weight:450}.meals span{color:#ffce87;margin-left:8px}
+.cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:14px}.cards a{color:#edf6f5}.cards div{margin-top:4px}
+.matrix> *{display:grid;grid-template-columns:58px repeat(8,1fr);gap:4px;margin:4px 0;align-items:center;text-align:center}
+.matrix span{padding:5px 0;border-radius:5px}.matrix a:hover{outline:2px solid #fff}
+.score{margin:24px 0}.score output{float:right}.score div{margin-top:8px;background:#25353d;border-radius:4px}.score i{display:block;height:14px;border-radius:4px;background:#84edcf}
+.panel button+button{margin-left:6px}.tools input{flex:1;min-width:120px;accent-color:#89e7cd}
+footer{margin:28px 0;padding:20px 0;border-top:1px solid #2b4040;font-size:13px}
+#bolus{margin:24px 0;border:0;padding:0}
+@media(max-width:760px){header nav{order:3;width:100%;justify-content:space-between}header small{font-size:10px}.tabs{margin:12px 0}.dayview .metrics{grid-template-columns:1fr 1fr}.dayview .metrics div{font-size:12px;padding:12px}.dayview strong{font-size:20px}
+.dayview button,.dayview select,nav a,.meals a{font-size:13px;padding:10px 8px}.cards{grid-template-columns:1fr}.matrix> *{grid-template-columns:41px repeat(8,1fr);gap:2px;font-size:11px}.matrix b{letter-spacing:0;font-size:10px}.matrix span{padding:8px 0}nav{gap:2px}.dayview h1{font-size:30px}.tools{gap:6px}.key output{margin:0}.panel button+button{margin-left:3px}}
+@media(max-width:360px){header .brand{font-size:18px}.dayview nav a{font-size:12px;padding:10px 5px}.dayview button,.dayview select{font-size:12px;padding:10px 6px}}
+
+@media(max-width:475px){.tabs{display:grid;grid-template-columns:repeat(4,1fr);gap:3px}.tabs a{text-align:center;padding:10px 2px}}
+.matrix a span{font-weight:600}
+</style><div id="app"></div><script src="demo.js"></script></html>
